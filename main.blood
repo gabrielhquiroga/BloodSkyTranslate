@@ -9,7 +9,7 @@ fn err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-const VALUE_FLAGS: [str; 32] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide", "--asr", "--tts", "--clone", "--voice", "--ref", "--es-voices", "--plugin-esp", "--ffmpeg"]
+const VALUE_FLAGS: [str; 33] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide", "--asr", "--tts", "--clone", "--voice", "--ref", "--es-voices", "--plugin-esp", "--ffmpeg", "--mod-dir"]
 
 fn has_flag(args: Vec<str>, name: str) -> bool {
     for a in args {
@@ -92,6 +92,8 @@ fn usage() needs { std.sys.Stdio } {
     out("                                               map a mod's voice files to INFO responses (dubbing v1)\n")
     out("  dub decode <file.fuz|file.xwm> --out <file.wav> [--ffmpeg PATH]\n")
     out("                                               decode a voice file to WAV (ffmpeg decoder)\n")
+    out("  dub align <inv.tsv> --mod-dir <dir> [--asr NAME] [--lang L] [--limit N] [--out aligned.tsv]\n")
+    out("                                               transcribe each voice file (ASR) and compare it with its INFO text\n")
     out("  translate --lines <l.tsv> [-o out.tsv] [--glossary glossary.tsv] [--bridge URL]\n")
     out("            [--model NAME] [--chat NAME] [--limit N] [--no-llm] [--max-chunk N]\n")
     out("            [--d1 URL] [--decide NAME] [--d1-min-conf 0.55] [--no-d1]\n")
@@ -709,10 +711,10 @@ fn resolve_decide_engine(args: Vec<str>) -> Option<EngineProfile> needs { std.sy
     }
 }
 
-fn cmd_dub(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+fn cmd_dub(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let pos = positionals(args)
     if pos.len() < 1 {
-        err("dub: need a stage: inventory <mod-dir|plugin.esp> [...] | decode <file.fuz> --out <file.wav>\n")
+        err("dub: need a stage: inventory <mod-dir|plugin.esp> [...] | decode <file.fuz> --out <file.wav> | align <inv.tsv> --mod-dir <dir>\n")
         return 1
     }
     let stage = pos[0]
@@ -721,6 +723,9 @@ fn cmd_dub(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Proc
     }
     if stage == "decode" {
         return cmd_dub_decode(args)
+    }
+    if stage == "align" {
+        return cmd_dub_align(args)
     }
     err("dub $stage: not implemented yet\n")
     return 1
@@ -772,6 +777,149 @@ fn cmd_dub_decode(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(out_wav)?) } catch { std.sys.IoError { .. } => .None }
     let len: u64 = match st { .Some(s) => s.len, .None => 0 }
     out("decoded $input -> $out_wav ($len bytes)\n")
+    0
+}
+
+fn cmd_dub_align(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let pos = positionals(args)
+    if pos.len() < 2 {
+        err("dub align: need <inv.tsv> --mod-dir <dir>\n")
+        return 1
+    }
+    let inv_path = pos[1]
+    let mod_dir = match arg_val(args, "--mod-dir") {
+        .Some(m) => m,
+        .None => {
+            err("dub align: need --mod-dir <mod dir (the one given to dub inventory)>\n")
+            return 1
+        }
+    }
+    let outp = arg_val(args, "--out") ?? ""
+    let lang = arg_val(args, "--lang") ?? "auto"
+    let ffmpeg = arg_val(args, "--ffmpeg") ?? "ffmpeg"
+    let limit: u64 = match arg_val(args, "--limit") {
+        .Some(v) => {
+            let n: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            match n {
+                .Some(x) => x,
+                .None => {
+                    err("dub align: --limit needs a number\n")
+                    return 1
+                }
+            }
+        }
+        .None => std.u64.MAX,
+    }
+    let legacy = LegacyOverrides { bridge: .None, model: .None, d1: .None }
+    let cfg = engines_from_args(args)
+    let engine = match resolve_engine(cfg, "asr", arg_val(args, "--asr"), legacy) {
+        .Some(e) => e,
+        .None => {
+            err("dub align: no ASR engine configured (use --asr <name> or defaults.asr in engines.json)\n")
+            return 1
+        }
+    }
+    match asr_engine_warning(engine) {
+        .Some(w) => err("${w}\n"),
+        .None => {}
+    }
+    let inv_text = try { std.sys.Fs.read_text(inv_path)? } catch {
+        std.sys.IoError { .. } => {
+            err("dub align: cannot read $inv_path\n")
+            return 1
+        },
+        std.Malformed { .. } => {
+            err("dub align: $inv_path is not valid UTF-8\n")
+            return 1
+        }
+    }
+    let lines = inv_text.lines()
+    // inventory audio paths are relative to <mod-dir>/sound/voice (the same root
+    // dub inventory scans), so align resolves them under that voice root.
+    let voice_root = std.path.join(std.path.join(mod_dir, "sound"), "voice")
+    let tmp_dir = std.sys.Env.var("TEMP") ?? "."
+    let tmp_wav = std.path.join(tmp_dir, "skytr_align.wav")
+    let rows: Vec<AlignRow> = []
+    let processed: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        if i == 1 && line.starts_with("plugin\t") {
+            continue
+        }
+        if processed >= limit {
+            break
+        }
+        let l = match parse_inv_line(line) {
+            .Some(x) => x,
+            .None => continue,
+        }
+        processed += 1
+        let audio_abs = std.path.join(voice_root, l.audio)
+        let lower_audio = std.text.ascii_lower_str(l.audio)
+        let wav_path = audio_abs.clone()
+        let decode_failed = false
+        if !lower_audio.ends_with(".wav") {
+            let data: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(audio_abs)?) } catch { std.sys.IoError { .. } => .None }
+            match data {
+                .None => {
+                    decode_failed = true
+                }
+                .Some(d) => {
+                    let xwm: Option<Vec<u8>> = if lower_audio.ends_with(".fuz") {
+                        match parse_fuz(d) {
+                            .Some(f) => .Some(f.xwm),
+                            .None => .None,
+                        }
+                    } else {
+                        .Some(d)
+                    }
+                    match xwm {
+                        .None => {
+                            decode_failed = true
+                        }
+                        .Some(x) => {
+                            if !xwm_to_wav(x, tmp_wav, ffmpeg, 120) {
+                                decode_failed = true
+                            } else {
+                                wav_path = tmp_wav.clone()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if decode_failed {
+            rows.push(AlignRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, expected: l.expected, heard: "", status: "error" })
+            continue
+        }
+        let heard = match asr_transcribe(engine, wav_path, lang, 300) {
+            .Some(t) => t,
+            .None => {
+                rows.push(AlignRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, expected: l.expected, heard: "", status: "error" })
+                continue
+            }
+        }
+        let status = align_status(l.expected, heard)
+        rows.push(AlignRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, expected: l.expected, heard, status })
+    }
+    // best effort: remove the shared decoded-wav temp
+    let _rm: bool = try {
+        std.sys.Fs.remove(tmp_wav)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !outp.is_empty() {
+        try {
+            std.sys.write_text(outp, align_to_tsv(rows))?
+        } catch {
+            std.sys.IoError { .. } => {
+                err("dub align: cannot write $outp\n")
+                return 1
+            }
+        }
+    }
+    out(align_summary(rows))
     0
 }
 
