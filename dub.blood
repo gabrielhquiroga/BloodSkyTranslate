@@ -917,6 +917,138 @@ pub fn voice_summary(rows: Vec<DubVoiceRow>) -> str {
 }
 
 // ---------------------------------------------------------------------------
+// Package (T11): WAV -> XWM -> FUZ, MO2-ready sound/voice tree
+// ---------------------------------------------------------------------------
+
+/// Build a FUZ voice file: magic `FUZE` + u32 version 1 + u32 lip size 0 (v1
+/// carries no lip data, see A5) + the xwm payload. Roundtrips with parse_fuz.
+pub fn build_fuz(xwm: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("FUZE")
+    b.push_u32_le(1)
+    b.push_u32_le(0)
+    b.push_bytes(xwm)
+    std.bytes.Bytes.into_vec(b)
+}
+
+/// One wav found in a package source tree: `<root>/<plugin-dir>/<voice-type>/<file>.wav`
+/// (the layout `dub voice` writes).
+pub struct PackWav {
+    plugin_dir: str,
+    voice_type: str,
+    file_name: str,
+}
+
+/// Scan `<root>/<plugin>/<voice-type>/*.wav`. Files that are not two levels
+/// deep, or are not .wav inside a voice-type dir, are counted as skipped
+/// instead of lost silently (same policy as the inventory scan).
+pub fn scan_wav_tree(root: str) -> (Vec<PackWav>, u64) needs { std.sys.Fs } {
+    let out: Vec<PackWav> = []
+    let skipped: u64 = 0
+    let plugin_entries = list_dir_quiet(root)
+    for e in plugin_entries {
+        if e.kind != std.sys.FileKind.Dir {
+            if !e.hidden {
+                skipped += 1
+            }
+            continue
+        }
+        if e.hidden {
+            continue
+        }
+        let plugin_dir = e.name.clone()
+        let pdir = std.path.join(root, plugin_dir)
+        let vt_entries = list_dir_quiet(pdir)
+        for v in vt_entries {
+            if v.kind != std.sys.FileKind.Dir {
+                if !v.hidden {
+                    skipped += 1
+                }
+                continue
+            }
+            if v.hidden {
+                continue
+            }
+            let vt = v.name.clone()
+            let vtp = std.path.join(pdir, vt)
+            let file_entries = list_dir_quiet(vtp)
+            for f in file_entries {
+                if f.kind != std.sys.FileKind.File {
+                    continue
+                }
+                if f.hidden {
+                    continue
+                }
+                let lower = std.text.ascii_lower_str(f.name)
+                if !lower.ends_with(".wav") {
+                    skipped += 1
+                    continue
+                }
+                out.push(PackWav { plugin_dir: plugin_dir.clone(), voice_type: vt.clone(), file_name: f.name.clone() })
+            }
+        }
+    }
+    (out, skipped)
+}
+
+/// Encode a wav to xwm with the external encoder. Contract (xWMAEncode):
+/// `<tool> <input.wav> <output.xwm>`, exit 0 on success. A different encoder
+/// can be used behind a tiny wrapper script with the same CLI.
+pub fn wav_to_xwm(in_wav: str, out_xwm: str, tool: str, timeout_s: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(tool)
+    cmd.timeout_ns = timeout_s * 1000000000
+    cmd.args.push(in_wav.clone())
+    cmd.args.push(out_xwm.clone())
+    let ok: bool = try {
+        let outp = std.sys.Process.run_status(cmd)?
+        match outp.status { .Code { code } => code == 0, _ => false }
+    } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+/// Human summary of a package run (stdout).
+pub fn pack_summary(total: u64, packed: u64, cached: u64, errors: u64) -> str {
+    "dub package: total=${total} packed=${packed} cached=${cached} error=${errors}\n"
+}
+
+// ---------------------------------------------------------------------------
+// Run translate step (T11): EN -> ES per line with a duration budget
+// ---------------------------------------------------------------------------
+
+/// Word-count budget for a dubbing translation: Spanish dialogue tends to run
+/// longer than English, so allow ~1.2x the source words plus a small buffer,
+/// with a floor so very short lines still get a sane limit.
+pub fn translate_word_budget(en: str) -> u64 {
+    let parts = en.split(" ")
+    let words: u64 = 0
+    for p in parts {
+        if !p.trim().is_empty() {
+            words += 1
+        }
+    }
+    let scaled = words * 12 / 10 + 2
+    if scaled < 4 {
+        4
+    } else {
+        scaled
+    }
+}
+
+/// Dubbing translation prompt: dialogue-only EN -> ES, concise for voice acting.
+pub fn dub_translate_prompt(en: str, budget_words: u64) -> str {
+    "Translate the following video game dialogue line from English to Spanish. It will be voiced: keep the translation concise, at most ${budget_words} words. Reply with the translation only, no quotes, no explanations.\n\nLine: ${en}"
+}
+
+/// Clean one chat translation reply: trim, drop surrounding double quotes.
+pub fn clean_translation(resp: str) -> str {
+    let t = resp.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return t[1..t.len() - 1].trim().clone()
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1228,6 +1360,75 @@ test "voice_to_tsv keeps the column count and voice_summary counts" {
     assert s.contains("total=2")
     assert s.contains("ok=1")
     assert s.contains("no-text=1")
+}
+
+test "build_fuz roundtrips through parse_fuz with lip size zero" {
+    let payload = std.bytes.of_str("RIFFxxxxWAVExwm")
+    let fuz = build_fuz(payload)
+    assert fuz.len() == 12 + payload.len()
+    assert fuz[0] == 70 && fuz[1] == 85 && fuz[2] == 90 && fuz[3] == 69
+    match parse_fuz(fuz) {
+        .Some(f) => {
+            assert f.ver == 1
+            assert f.lip_size == 0
+            assert f.xwm.len() == payload.len()
+            assert f.xwm[0] == 82
+        }
+        .None => assert false,
+    }
+}
+
+test "scan_wav_tree collects the two-level wav layout and counts strays" {
+    provide { std.sys.MemFs } {
+        let ok: bool = try {
+            std.sys.Fs.make_dir_all("/w/dawnguard.esm/femalecommander")?
+            std.sys.Fs.write("/w/dawnguard.esm/femalecommander/a__00000001_1.wav", std.bytes.of_str("x"))?
+            std.sys.Fs.write("/w/dawnguard.esm/femalecommander/b__00000002_1.wav", std.bytes.of_str("x"))?
+            std.sys.Fs.write("/w/dawnguard.esm/femalecommander/notes.txt", std.bytes.of_str("x"))?
+            std.sys.Fs.make_dir_all("/w/dawnguard.esm/malecommander")?
+            std.sys.Fs.write("/w/dawnguard.esm/malecommander/c__00000003_1.wav", std.bytes.of_str("x"))?
+            std.sys.Fs.write("/w/stray.wav", std.bytes.of_str("x"))?
+            std.sys.Fs.write("/w/dawnguard.esm/loose.wav", std.bytes.of_str("x"))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert ok
+        let (wavs, skipped) = scan_wav_tree("/w")
+        assert wavs.len() == 3
+        assert skipped == 3
+        let first = wavs[0]
+        assert first.plugin_dir == "dawnguard.esm"
+        assert first.voice_type == "femalecommander"
+        assert first.file_name.ends_with(".wav")
+    }
+}
+
+test "translate_word_budget scales with source words and floors at four" {
+    assert translate_word_budget("") == 4
+    assert translate_word_budget("Hello there") == 4
+    assert translate_word_budget("a b c d e") == 8
+    assert translate_word_budget("one two three four five six seven eight") == 11
+}
+
+test "dub_translate_prompt carries the line and the budget" {
+    let p = dub_translate_prompt("I knew I heard something!", 6)
+    assert p.contains("I knew I heard something!")
+    assert p.contains("6 words")
+    assert p.contains("Spanish")
+}
+
+test "clean_translation trims and drops surrounding quotes" {
+    assert clean_translation("Hola") == "Hola"
+    assert clean_translation("  Hola  ") == "Hola"
+    assert clean_translation("\"Hola como te va\"") == "Hola como te va"
+    assert clean_translation("\"\"") == ""
+}
+
+test "pack_summary counts the run" {
+    let s = pack_summary(10, 6, 3, 1)
+    assert s.contains("total=10")
+    assert s.contains("packed=6")
+    assert s.contains("cached=3")
+    assert s.contains("error=1")
 }
 
 test "build_inventory maps a synthetic plugin through scan, chain and text" {

@@ -9,7 +9,7 @@ fn err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-const VALUE_FLAGS: [str; 36] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide", "--asr", "--tts", "--clone", "--voice", "--ref", "--es-voices", "--plugin-esp", "--ffmpeg", "--mod-dir", "--es-texts", "--out-dir", "--max-dev"]
+const VALUE_FLAGS: [str; 37] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide", "--asr", "--tts", "--clone", "--voice", "--ref", "--es-voices", "--plugin-esp", "--ffmpeg", "--mod-dir", "--es-texts", "--out-dir", "--max-dev", "--xwm-tool"]
 
 fn has_flag(args: Vec<str>, name: str) -> bool {
     for a in args {
@@ -97,6 +97,11 @@ fn usage() needs { std.sys.Stdio } {
     out("  dub voice <inv.tsv> --es-texts <tsv> --mod-dir <dir> --es-voices <dir> --out-dir <dir>\n")
     out("            [--tts NAME] [--voice V] [--lang L] [--max-dev N] [--limit N] [--out rows.tsv] [--ffmpeg PATH]\n")
     out("                                               synthesize ES lines (TTS/clone + ref) with duration control\n")
+    out("  dub package <wav-dir> --out-dir <dir> --xwm-tool <path> [--limit N]\n")
+    out("                                               pack wavs into sound/voice/<plugin>/<voicetype>/*.fuz (MO2-ready)\n")
+    out("  dub run --mod-dir <dir> --out-dir <work> [--es-voices <dir>] [--game] [--plugin-esp] [--chat NAME]\n")
+    out("            [--asr NAME] [--tts NAME] [--voice V] [--lang L] [--ffmpeg PATH] [--xwm-tool PATH] [--max-dev N] [--limit N]\n")
+    out("            full pipeline inventory -> align -> translate -> voice -> package; resumable, skips official ES audio\n")
     out("  translate --lines <l.tsv> [-o out.tsv] [--glossary glossary.tsv] [--bridge URL]\n")
     out("            [--model NAME] [--chat NAME] [--limit N] [--no-llm] [--max-chunk N]\n")
     out("            [--d1 URL] [--decide NAME] [--d1-min-conf 0.55] [--no-d1]\n")
@@ -717,7 +722,7 @@ fn resolve_decide_engine(args: Vec<str>) -> Option<EngineProfile> needs { std.sy
 fn cmd_dub(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let pos = positionals(args)
     if pos.len() < 1 {
-        err("dub: need a stage: inventory <mod-dir|plugin.esp> [...] | decode <file.fuz> --out <file.wav> | align <inv.tsv> --mod-dir <dir>\n")
+        err("dub: need a stage: inventory <mod-dir|plugin.esp> [...] | decode <file.fuz> --out <file.wav> | align <inv.tsv> --mod-dir <dir> | voice ... | package ... | run ...\n")
         return 1
     }
     let stage = pos[0]
@@ -732,6 +737,12 @@ fn cmd_dub(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
     }
     if stage == "voice" {
         return cmd_dub_voice(args)
+    }
+    if stage == "package" {
+        return cmd_dub_package(args)
+    }
+    if stage == "run" {
+        return cmd_dub_run(args)
     }
     err("dub $stage: not implemented yet\n")
     return 1
@@ -1226,6 +1237,378 @@ fn cmd_dub_voice(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         }
     }
     out(voice_summary(rows))
+    0
+}
+
+fn cmd_dub_package(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let pos = positionals(args)
+    if pos.len() < 2 {
+        err("dub package: need <wav-dir> --out-dir <dir> --xwm-tool <path>\n")
+        return 1
+    }
+    let wav_dir = pos[1]
+    let out_dir = match arg_val(args, "--out-dir") {
+        .Some(v) => v,
+        .None => {
+            err("dub package: need --out-dir <dir>\n")
+            return 1
+        }
+    }
+    let limit: u64 = match arg_val(args, "--limit") {
+        .Some(v) => {
+            let n: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            match n {
+                .Some(x) => x,
+                .None => {
+                    err("dub package: --limit needs a number\n")
+                    return 1
+                }
+            }
+        }
+        .None => std.u64.MAX,
+    }
+    let (wavs, skipped) = scan_wav_tree(wav_dir)
+    if wavs.is_empty() {
+        out("dub package: no wavs under $wav_dir; nothing to pack\n")
+        return 0
+    }
+    let tool = match arg_val(args, "--xwm-tool") {
+        .Some(v) => v,
+        .None => {
+            err("dub package: need --xwm-tool <path to the wav->xwm encoder (e.g. xWMAEncode.exe)>\n")
+            return 1
+        }
+    }
+    let tmp_dir = std.sys.Env.var("TEMP") ?? "."
+    let tmp_xwm = std.path.join(tmp_dir, "skytr_pack.xwm")
+    let packed: u64 = 0
+    let cached: u64 = 0
+    let errors: u64 = 0
+    let processed: u64 = 0
+    for w in wavs {
+        if processed >= limit {
+            break
+        }
+        processed += 1
+        let base = path_basename(w.file_name)
+        let stem = base[0..base.len() - 4].clone()
+        let vt_dir = std.path.join(std.path.join(std.path.join(std.path.join(out_dir, "sound"), "voice"), w.plugin_dir), w.voice_type)
+        let target = std.path.join(vt_dir, "${stem}.fuz")
+        let exists: bool = try { std.sys.Fs.exists(target)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            cached += 1
+            continue
+        }
+        let src = std.path.join(std.path.join(std.path.join(wav_dir, w.plugin_dir), w.voice_type), w.file_name)
+        if !wav_to_xwm(src, tmp_xwm, tool, 120) {
+            errors += 1
+            err("dub package: encode failed: $src\n")
+            continue
+        }
+        let xwm_data: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(tmp_xwm)?) } catch { std.sys.IoError { .. } => .None }
+        match xwm_data {
+            .None => {
+                errors += 1
+                err("dub package: no xwm produced for $src\n")
+            }
+            .Some(x) => {
+                let fuz = build_fuz(x)
+                let mkdir_ok: bool = try {
+                    std.sys.Fs.make_dir_all(vt_dir)?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                if !mkdir_ok {
+                    errors += 1
+                    err("dub package: cannot create $vt_dir\n")
+                    continue
+                }
+                let write_ok: bool = try {
+                    std.sys.Fs.write(target, fuz)?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                if !write_ok {
+                    errors += 1
+                    err("dub package: cannot write $target\n")
+                } else {
+                    packed += 1
+                }
+            }
+        }
+    }
+    // best effort: remove the shared temp
+    let _rm: bool = try {
+        std.sys.Fs.remove(tmp_xwm)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    out(pack_summary(processed, packed, cached, errors))
+    if skipped > 0 {
+        out("dub package: skipped=$skipped (expected <plugin>/<voicetype>/*.wav)\n")
+    }
+    0
+}
+
+fn cmd_dub_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let mod_dir = match arg_val(args, "--mod-dir") {
+        .Some(v) => v,
+        .None => {
+            err("dub run: need --mod-dir <mod dir>\n")
+            return 1
+        }
+    }
+    let work = match arg_val(args, "--out-dir") {
+        .Some(v) => v,
+        .None => {
+            err("dub run: need --out-dir <work dir>\n")
+            return 1
+        }
+    }
+    let lang = arg_val(args, "--lang") ?? "es"
+    let game = arg_val(args, "--game")
+    let plugin_esp = arg_val(args, "--plugin-esp")
+    let es_dir = arg_val(args, "--es-voices")
+    let ffmpeg = arg_val(args, "--ffmpeg") ?? "ffmpeg"
+    let limit: u64 = match arg_val(args, "--limit") {
+        .Some(v) => {
+            let n: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            match n {
+                .Some(x) => x,
+                .None => {
+                    err("dub run: --limit needs a number\n")
+                    return 1
+                }
+            }
+        }
+        .None => std.u64.MAX,
+    }
+    let max_dev: u64 = match arg_val(args, "--max-dev") {
+        .Some(v) => {
+            let n: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            match n {
+                .Some(x) => x,
+                .None => {
+                    err("dub run: --max-dev needs a number\n")
+                    return 1
+                }
+            }
+        }
+        .None => 20,
+    }
+    let legacy = LegacyOverrides { bridge: arg_val(args, "--bridge"), model: arg_val(args, "--model"), d1: arg_val(args, "--d1") }
+    let mkdir_ok: bool = try {
+        std.sys.Fs.make_dir_all(work)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !mkdir_ok {
+        err("dub run: cannot create $work\n")
+        return 1
+    }
+    // TTS is mandatory for the pipeline: fail before spending LLM/ASR calls.
+    match resolve_engine(engines_from_args(args), "tts", arg_val(args, "--tts"), legacy) {
+        .Some(_) => {}
+        .None => {
+            err("dub run: no TTS engine configured (use --tts <name> or defaults.tts in engines.json)\n")
+            return 1
+        }
+    }
+    // 1. inventory (artifact: inv.tsv)
+    out("dub run: inventory $mod_dir\n")
+    let inv = build_inventory(mod_dir, game, plugin_esp, es_dir)
+    if inv.total == 0 {
+        out("dub run: no audio: dubbing not applicable\n")
+        return 0
+    }
+    let inv_path = std.path.join(work, "inv.tsv")
+    try {
+        std.sys.write_text(inv_path, inventory_to_tsv(inv.rows))?
+    } catch {
+        std.sys.IoError { .. } => {
+            err("dub run: cannot write $inv_path\n")
+            return 1
+        }
+    }
+    out(inventory_summary(inv))
+    // 2. align (QA; artifact: aligned.tsv; skipped when cached or no ASR engine)
+    let aligned_path = std.path.join(work, "aligned.tsv")
+    let aligned_exists: bool = try { std.sys.Fs.exists(aligned_path)? } catch { std.sys.IoError { .. } => false }
+    if aligned_exists {
+        out("dub run: align cached ($aligned_path)\n")
+    } else {
+        match resolve_engine(engines_from_args(args), "asr", arg_val(args, "--asr"), legacy) {
+            .None => out("dub run: no ASR engine; skipping align\n"),
+            .Some(_) => {
+                let align_args: Vec<str> = ["dub", "align", inv_path.clone(), "--mod-dir", mod_dir.clone(), "--out", aligned_path, "--lang", lang.clone(), "--ffmpeg", ffmpeg.clone()]
+                match arg_val(args, "--asr") {
+                    .Some(v) => {
+                        align_args.push("--asr")
+                        align_args.push(v)
+                    }
+                    .None => {}
+                }
+                match arg_val(args, "--engines") {
+                    .Some(v) => {
+                        align_args.push("--engines")
+                        align_args.push(v)
+                    }
+                    .None => {}
+                }
+                match arg_val(args, "--limit") {
+                    .Some(v) => {
+                        align_args.push("--limit")
+                        align_args.push(v)
+                    }
+                    .None => {}
+                }
+                let rc = cmd_dub_align(align_args)
+                if rc != 0 {
+                    return rc
+                }
+            }
+        }
+    }
+    // 3. translate (artifact: es.tsv; per line, resumable, duration budget)
+    let es_path = std.path.join(work, "es.tsv")
+    let chat_engine = match resolve_engine(engines_from_args(args), "chat", arg_val(args, "--chat"), legacy) {
+        .Some(e) => e,
+        .None => {
+            err("dub run: no chat engine configured\n")
+            return 1
+        }
+    }
+    match chat_engine_warning(chat_engine) {
+        .Some(w) => err("${w}\n"),
+        .None => {}
+    }
+    let es_read: Option<str> = try { .Some(std.sys.Fs.read_text(es_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    let es_map = match es_read {
+        .Some(t) => parse_es_texts(t),
+        .None => Map.new<str, str>(),
+    }
+    let translated: u64 = 0
+    let cached_es: u64 = 0
+    let t_errors: u64 = 0
+    let cand: u64 = 0
+    let es_lines: Vec<str> = []
+    let ri: u64 = 0
+    while ri < inv.rows.len() {
+        let r = inv.rows[ri]
+        ri += 1
+        if cand >= limit {
+            break
+        }
+        if r.text.is_empty() {
+            continue
+        }
+        if r.es == "yes" {
+            continue
+        }
+        cand += 1
+        let key = "${std.text.ascii_lower_str(r.fid)}:${r.resp}"
+        match es_map.lookup(key) {
+            .Some(t) => {
+                cached_es += 1
+                es_lines.push("${r.fid}\t${r.resp}\t${esc_field(t)}")
+            }
+            .None => {
+                let budget = translate_word_budget(r.text)
+                let prompt = dub_translate_prompt(r.text, budget)
+                match chat_adapter_call(chat_engine, prompt, 120) {
+                    .Some(resp) => {
+                        let clean = clean_translation(resp)
+                        if clean.is_empty() {
+                            t_errors += 1
+                            err("dub run: empty translation for ${r.fid} resp ${r.resp}\n")
+                        } else {
+                            translated += 1
+                            es_lines.push("${r.fid}\t${r.resp}\t${esc_field(clean)}")
+                        }
+                    }
+                    .None => {
+                        t_errors += 1
+                        err("dub run: translation failed for ${r.fid} resp ${r.resp}\n")
+                    }
+                }
+            }
+        }
+    }
+    let es_text = ""
+    for l in es_lines {
+        es_text.push(l)
+        es_text.push("\n")
+    }
+    try {
+        std.sys.write_text(es_path, es_text)?
+    } catch {
+        std.sys.IoError { .. } => {
+            err("dub run: cannot write $es_path\n")
+            return 1
+        }
+    }
+    out("dub run: translate: candidates=${cand} translated=${translated} cached=${cached_es} error=${t_errors}\n")
+    if cand > 0 && translated == 0 && cached_es == 0 {
+        err("dub run: no ES text produced; is the chat engine up?\n")
+        return 1
+    }
+    // 4. voice (artifacts: wavs/)
+    let wavs_dir = std.path.join(work, "wavs")
+    let es_dir_eff = match es_dir {
+        .Some(d) => d,
+        .None => std.path.join(work, "no-es-voices"),
+    }
+    let voice_args: Vec<str> = ["dub", "voice", inv_path, "--es-texts", es_path, "--mod-dir", mod_dir, "--es-voices", es_dir_eff, "--out-dir", wavs_dir.clone(), "--lang", lang, "--max-dev", std.text.show(max_dev), "--ffmpeg", ffmpeg]
+    match arg_val(args, "--tts") {
+        .Some(v) => {
+            voice_args.push("--tts")
+            voice_args.push(v)
+        }
+        .None => {}
+    }
+    match arg_val(args, "--engines") {
+        .Some(v) => {
+            voice_args.push("--engines")
+            voice_args.push(v)
+        }
+        .None => {}
+    }
+    match arg_val(args, "--voice") {
+        .Some(v) => {
+            voice_args.push("--voice")
+            voice_args.push(v)
+        }
+        .None => {}
+    }
+    match arg_val(args, "--limit") {
+        .Some(v) => {
+            voice_args.push("--limit")
+            voice_args.push(v)
+        }
+        .None => {}
+    }
+    let rc = cmd_dub_voice(voice_args)
+    if rc != 0 {
+        return rc
+    }
+    // 5. package (artifact: mod/sound/voice/...; MO2-ready tree)
+    let mod_out = std.path.join(work, "mod")
+    let pack_args: Vec<str> = ["dub", "package", wavs_dir, "--out-dir", mod_out]
+    match arg_val(args, "--xwm-tool") {
+        .Some(v) => {
+            pack_args.push("--xwm-tool")
+            pack_args.push(v)
+        }
+        .None => {}
+    }
+    match arg_val(args, "--limit") {
+        .Some(v) => {
+            pack_args.push("--limit")
+            pack_args.push(v)
+        }
+        .None => {}
+    }
+    let rc = cmd_dub_package(pack_args)
+    if rc != 0 {
+        return rc
+    }
+    out("dub run: artifacts under $work (inv.tsv, aligned.tsv, es.tsv, wavs/, mod/sound/voice/)\n")
     0
 }
 
