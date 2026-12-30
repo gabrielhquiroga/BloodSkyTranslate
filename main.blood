@@ -9,7 +9,7 @@ fn err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-const VALUE_FLAGS: [str; 33] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide", "--asr", "--tts", "--clone", "--voice", "--ref", "--es-voices", "--plugin-esp", "--ffmpeg", "--mod-dir"]
+const VALUE_FLAGS: [str; 36] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide", "--asr", "--tts", "--clone", "--voice", "--ref", "--es-voices", "--plugin-esp", "--ffmpeg", "--mod-dir", "--es-texts", "--out-dir", "--max-dev"]
 
 fn has_flag(args: Vec<str>, name: str) -> bool {
     for a in args {
@@ -94,6 +94,9 @@ fn usage() needs { std.sys.Stdio } {
     out("                                               decode a voice file to WAV (ffmpeg decoder)\n")
     out("  dub align <inv.tsv> --mod-dir <dir> [--asr NAME] [--lang L] [--limit N] [--out aligned.tsv]\n")
     out("                                               transcribe each voice file (ASR) and compare it with its INFO text\n")
+    out("  dub voice <inv.tsv> --es-texts <tsv> --mod-dir <dir> --es-voices <dir> --out-dir <dir>\n")
+    out("            [--tts NAME] [--voice V] [--lang L] [--max-dev N] [--limit N] [--out rows.tsv] [--ffmpeg PATH]\n")
+    out("                                               synthesize ES lines (TTS/clone + ref) with duration control\n")
     out("  translate --lines <l.tsv> [-o out.tsv] [--glossary glossary.tsv] [--bridge URL]\n")
     out("            [--model NAME] [--chat NAME] [--limit N] [--no-llm] [--max-chunk N]\n")
     out("            [--d1 URL] [--decide NAME] [--d1-min-conf 0.55] [--no-d1]\n")
@@ -727,6 +730,9 @@ fn cmd_dub(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
     if stage == "align" {
         return cmd_dub_align(args)
     }
+    if stage == "voice" {
+        return cmd_dub_voice(args)
+    }
     err("dub $stage: not implemented yet\n")
     return 1
 }
@@ -920,6 +926,306 @@ fn cmd_dub_align(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         }
     }
     out(align_summary(rows))
+    0
+}
+
+fn cmd_dub_voice(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let pos = positionals(args)
+    if pos.len() < 2 {
+        err("dub voice: need <inv.tsv> --es-texts <tsv> --mod-dir <dir> --es-voices <dir> --out-dir <dir>\n")
+        return 1
+    }
+    let inv_path = pos[1]
+    let es_texts_path = match arg_val(args, "--es-texts") {
+        .Some(v) => v,
+        .None => {
+            err("dub voice: need --es-texts <tsv>\n")
+            return 1
+        }
+    }
+    let mod_dir = match arg_val(args, "--mod-dir") {
+        .Some(v) => v,
+        .None => {
+            err("dub voice: need --mod-dir <mod dir (the one given to dub inventory)>\n")
+            return 1
+        }
+    }
+    let es_dir = match arg_val(args, "--es-voices") {
+        .Some(v) => v,
+        .None => {
+            err("dub voice: need --es-voices <dir>\n")
+            return 1
+        }
+    }
+    let out_dir = match arg_val(args, "--out-dir") {
+        .Some(v) => v,
+        .None => {
+            err("dub voice: need --out-dir <dir>\n")
+            return 1
+        }
+    }
+    let lang = arg_val(args, "--lang") ?? "es"
+    let max_dev: u64 = match arg_val(args, "--max-dev") {
+        .Some(v) => {
+            let n: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            match n {
+                .Some(x) => x,
+                .None => {
+                    err("dub voice: --max-dev needs a number\n")
+                    return 1
+                }
+            }
+        }
+        .None => 20,
+    }
+    let limit: u64 = match arg_val(args, "--limit") {
+        .Some(v) => {
+            let n: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            match n {
+                .Some(x) => x,
+                .None => {
+                    err("dub voice: --limit needs a number\n")
+                    return 1
+                }
+            }
+        }
+        .None => std.u64.MAX,
+    }
+    let ffmpeg = arg_val(args, "--ffmpeg") ?? "ffmpeg"
+    let rows_out = arg_val(args, "--out") ?? ""
+    let legacy = LegacyOverrides { bridge: .None, model: .None, d1: .None }
+    let cfg = engines_from_args(args)
+    let engine = match resolve_engine(cfg, "tts", arg_val(args, "--tts"), legacy) {
+        .Some(e) => e,
+        .None => {
+            err("dub voice: no TTS engine configured (use --tts <name> or defaults.tts in engines.json)\n")
+            return 1
+        }
+    }
+    let voice: Option<str> = match arg_val(args, "--voice") {
+        .Some(v) => .Some(v),
+        .None => profile_voice(engine),
+    }
+    match tts_engine_warning(engine, voice) {
+        .Some(w) => err("${w}\n"),
+        .None => {}
+    }
+    let es_raw = try { std.sys.Fs.read_text(es_texts_path)? } catch {
+        std.sys.IoError { .. } => {
+            err("dub voice: cannot read $es_texts_path\n")
+            return 1
+        },
+        std.Malformed { .. } => {
+            err("dub voice: $es_texts_path is not valid UTF-8\n")
+            return 1
+        }
+    }
+    let es_map = parse_es_texts(es_raw)
+    let inv_text = try { std.sys.Fs.read_text(inv_path)? } catch {
+        std.sys.IoError { .. } => {
+            err("dub voice: cannot read $inv_path\n")
+            return 1
+        },
+        std.Malformed { .. } => {
+            err("dub voice: $inv_path is not valid UTF-8\n")
+            return 1
+        }
+    }
+    let lines = inv_text.lines()
+    let voice_root = std.path.join(std.path.join(mod_dir, "sound"), "voice")
+    let tmp_dir = std.sys.Env.var("TEMP") ?? "."
+    let src_wav = std.path.join(tmp_dir, "skytr_voice_src.wav")
+    let synth_wav = std.path.join(tmp_dir, "skytr_voice_synth.wav")
+    let ref_wav = std.path.join(tmp_dir, "skytr_voice_ref.wav")
+    let rows: Vec<DubVoiceRow> = []
+    let refs = Map.new<str, str>()
+    let processed: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        if i == 1 && line.starts_with("plugin\t") {
+            continue
+        }
+        if processed >= limit {
+            break
+        }
+        let l = match parse_inv_line(line) {
+            .Some(x) => x,
+            .None => continue,
+        }
+        processed += 1
+        let key = "${std.text.ascii_lower_str(l.fid)}:${l.resp}"
+        let es_line = match es_map.lookup(key) {
+            .Some(t) => t,
+            .None => {
+                rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "no-text", orig_ms: 0, synth_ms: 0, atempo: "" })
+                continue
+            }
+        }
+        let audio_base = path_basename(l.audio)
+        let stem = audio_base[0..audio_base.len() - 4].clone()
+        let final_dir = std.path.join(std.path.join(out_dir, l.plugin), l.voice_type)
+        let final_wav = std.path.join(final_dir, "${stem}.wav")
+        let final_exists: bool = try { std.sys.Fs.exists(final_wav)? } catch { std.sys.IoError { .. } => false }
+        if final_exists {
+            rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "cached", orig_ms: 0, synth_ms: 0, atempo: "" })
+            continue
+        }
+        // source duration: decode the mod's own audio, then measure the wav
+        let audio_abs = std.path.join(voice_root, l.audio)
+        let lower_audio = std.text.ascii_lower_str(l.audio)
+        let src_data: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(audio_abs)?) } catch { std.sys.IoError { .. } => .None }
+        let src_xwm: Option<Vec<u8>> = match src_data {
+            .None => .None,
+            .Some(d) => {
+                if lower_audio.ends_with(".fuz") {
+                    match parse_fuz(d) {
+                        .Some(f) => .Some(f.xwm),
+                        .None => .None,
+                    }
+                } else {
+                    .Some(d)
+                }
+            }
+        }
+        match src_xwm {
+            .None => {
+                rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "no-source", orig_ms: 0, synth_ms: 0, atempo: "" })
+                continue
+            }
+            .Some(x) => {
+                if !xwm_to_wav(x, src_wav, ffmpeg, 120) {
+                    rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "no-source", orig_ms: 0, synth_ms: 0, atempo: "" })
+                    continue
+                }
+            }
+        }
+        let src_read: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(src_wav)?) } catch { std.sys.IoError { .. } => .None }
+        let orig_ms: u64 = match src_read {
+            .Some(b) => match wav_duration_ms(b) {
+                .Some(ms) => ms,
+                .None => 0,
+            },
+            .None => 0,
+        }
+        // ES reference clip for this voice type (decoded once, cached)
+        let ref: str = match refs.lookup(l.voice_type) {
+            .Some(r) => r,
+            .None => {
+                let r = ""
+                match pick_es_ref(es_dir, l.plugin, l.voice_type) {
+                    .Some(clip) => {
+                        let clip_lower = std.text.ascii_lower_str(clip)
+                        if clip_lower.ends_with(".wav") {
+                            r = clip.clone()
+                        } else {
+                            let clip_data: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(clip)?) } catch { std.sys.IoError { .. } => .None }
+                            match clip_data {
+                                .None => {}
+                                .Some(cd) => {
+                                    let cxwm: Option<Vec<u8>> = if clip_lower.ends_with(".fuz") {
+                                        match parse_fuz(cd) {
+                                            .Some(f) => .Some(f.xwm),
+                                            .None => .None,
+                                        }
+                                    } else {
+                                        .Some(cd)
+                                    }
+                                    match cxwm {
+                                        .Some(cx) => {
+                                            if xwm_to_wav(cx, ref_wav, ffmpeg, 120) {
+                                                r = ref_wav.clone()
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                refs.insert(l.voice_type.clone(), r.clone())
+                r
+            }
+        }
+        // synthesize the ES line
+        let synth_res = tts_synthesize(engine, es_line, synth_wav, voice, ref, lang, 300)
+        match synth_res {
+            .Some(_) => {}
+            .None => {
+                rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "synth-error", orig_ms: orig_ms, synth_ms: 0, atempo: "" })
+                continue
+            }
+        }
+        let synth_read: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(synth_wav)?) } catch { std.sys.IoError { .. } => .None }
+        let synth_ok = false
+        let synth_ms: u64 = 0
+        match synth_read {
+            .Some(b) => match wav_duration_ms(b) {
+                .Some(ms) => {
+                    synth_ms = ms
+                    synth_ok = true
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+        if !synth_ok {
+            rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "synth-error", orig_ms: orig_ms, synth_ms: 0, atempo: "" })
+            continue
+        }
+        let plan = atempo_plan(orig_ms, synth_ms, max_dev)
+        let mkdir_ok: bool = try {
+            std.sys.Fs.make_dir_all(final_dir)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !mkdir_ok {
+            rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "final-error", orig_ms: orig_ms, synth_ms: synth_ms, atempo: "" })
+            continue
+        }
+        let final_ok: bool = match plan {
+            .None => {
+                let cp: Option<u64> = try { .Some(std.sys.Fs.copy_file(synth_wav, final_wav)?) } catch { std.sys.IoError { .. } => .None }
+                cp.is_some()
+            }
+            .Some(pct) => atempo_wav(synth_wav, final_wav, pct, ffmpeg, 120),
+        }
+        if !final_ok {
+            rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "final-error", orig_ms: orig_ms, synth_ms: synth_ms, atempo: "" })
+            continue
+        }
+        let atempo_s = match plan {
+            .Some(p) => format_atempo(p),
+            .None => "",
+        }
+        rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "ok", orig_ms: orig_ms, synth_ms: synth_ms, atempo: atempo_s })
+    }
+    // best effort: remove the shared temps
+    let _rm1: bool = try {
+        std.sys.Fs.remove(src_wav)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _rm2: bool = try {
+        std.sys.Fs.remove(synth_wav)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _rm3: bool = try {
+        std.sys.Fs.remove(ref_wav)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !rows_out.is_empty() {
+        try {
+            std.sys.write_text(rows_out, voice_to_tsv(rows))?
+        } catch {
+            std.sys.IoError { .. } => {
+                err("dub voice: cannot write $rows_out\n")
+                return 1
+            }
+        }
+    }
+    out(voice_summary(rows))
     0
 }
 

@@ -714,6 +714,209 @@ pub fn align_summary(rows: Vec<AlignRow>) -> str {
 }
 
 // ---------------------------------------------------------------------------
+// Voice (T10): ES reference selection, synthesis and duration control
+// ---------------------------------------------------------------------------
+
+fn fourcc_at(d: [u8], off: u64, a: u32, b: u32, c: u32, e: u32) -> bool {
+    off + 4 <= d.len() && d[off].to_u32() == a && d[off + 1].to_u32() == b && d[off + 2].to_u32() == c && d[off + 3].to_u32() == e
+}
+
+/// Duration of a RIFF/WAVE payload in milliseconds (fmt byte rate + data size).
+/// None when the file is not a readable RIFF/WAVE with a fmt and a data chunk.
+pub fn wav_duration_ms(data: [u8]) -> Option<u64> {
+    if data.len() < 12 {
+        return .None
+    }
+    if !fourcc_at(data, 0, 82, 73, 70, 70) || !fourcc_at(data, 8, 87, 65, 86, 69) {
+        return .None
+    }
+    let p: u64 = 12
+    let byte_rate: u64 = 0
+    let data_size: u64 = 0
+    let found_rate = false
+    let found_data = false
+    while p + 8 <= data.len() {
+        let csize = u32_at(data, p + 4).to_u64()
+        let body = p + 8
+        if fourcc_at(data, p, 102, 109, 116, 32) {
+            if csize >= 12 && body + 12 <= data.len() {
+                byte_rate = u32_at(data, body + 8).to_u64()
+                found_rate = true
+            }
+        } else if fourcc_at(data, p, 100, 97, 116, 97) {
+            // The data chunk header is enough: trust its size even when the
+            // payload is truncated (duration is an estimate, not a gate).
+            data_size = csize
+            found_data = true
+            break
+        }
+        if body + csize > data.len() {
+            break
+        }
+        p = body + csize + (csize % 2)
+    }
+    if !found_rate || !found_data || byte_rate == 0 {
+        return .None
+    }
+    .Some(data_size * 1000 / byte_rate)
+}
+
+/// Duration-control plan: Some(percent) when the synthesized line deviates from
+/// the original beyond ±max_dev_pct (percent of the original duration, clamped
+/// to the atempo filter range 50..200); None when the synthesis already fits.
+pub fn atempo_plan(orig_ms: u64, synth_ms: u64, max_dev_pct: u64) -> Option<u64> {
+    if orig_ms == 0 {
+        return .None
+    }
+    let ratio_pct = synth_ms * 100 / orig_ms
+    if ratio_pct + max_dev_pct >= 100 && ratio_pct <= 100 + max_dev_pct {
+        return .None
+    }
+    let clamped: u64 = if ratio_pct < 50 {
+        50
+    } else if ratio_pct > 200 {
+        200
+    } else {
+        ratio_pct
+    }
+    .Some(clamped)
+}
+
+/// atempo factor rendering: 54 -> "0.54", 5 -> "0.05", 135 -> "1.35".
+pub fn format_atempo(pct: u64) -> str {
+    let whole = pct / 100
+    let frac = pct % 100
+    let f = if frac < 10 { "0" } else { "" }
+    "${whole}.${f}${frac}"
+}
+
+/// ES text table for the voice stage: lines `<fid8hex>\t<resp>\t<text>` (no
+/// header). The map is keyed by "<lowercased fid>:<resp>" with the ES text.
+pub fn parse_es_texts(text: str) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let f = line.split("\t")
+        if f.len() < 3 {
+            continue
+        }
+        let key = "${std.text.ascii_lower_str(f[0].trim())}:${f[1].trim()}"
+        m.insert(key, unesc_field(f[2]))
+    }
+    m
+}
+
+/// Pick one ES reference clip for a voice type: the first audio file (sorted)
+/// under <es-dir>/<plugin-dir>/<voice-type>. None when the folder has no audio.
+pub fn pick_es_ref(es_dir: str, plugin_dir: str, voice_type: str) -> Option<str> needs { std.sys.Fs } {
+    let inner = std.path.join(es_dir, plugin_dir)
+    let mid = std.path.join(inner, voice_type)
+    let entries = list_dir_quiet(mid)
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind != std.sys.FileKind.File {
+            continue
+        }
+        if e.hidden {
+            continue
+        }
+        if is_audio_file(e.name) {
+            names.push(e.name.clone())
+        }
+    }
+    if names.is_empty() {
+        return .None
+    }
+    names.sort()
+    .Some(std.path.join(mid, names[0].clone()))
+}
+
+/// Speed-adjust a wav with ffmpeg's atempo filter to the given percent factor.
+pub fn atempo_wav(in_wav: str, out_wav: str, pct: u64, ffmpeg: str, timeout_s: u64) -> bool needs { std.sys.Process } {
+    let factor = format_atempo(pct)
+    let cmd = std.sys.command(ffmpeg)
+    cmd.timeout_ns = timeout_s * 1000000000
+    cmd.args.push("-hide_banner")
+    cmd.args.push("-loglevel")
+    cmd.args.push("error")
+    cmd.args.push("-y")
+    cmd.args.push("-i")
+    cmd.args.push(in_wav.clone())
+    cmd.args.push("-filter:a")
+    cmd.args.push("atempo=${factor}")
+    cmd.args.push(out_wav.clone())
+    let ok: bool = try {
+        let outp = std.sys.Process.run_status(cmd)?
+        match outp.status { .Code { code } => code == 0, _ => false }
+    } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+/// One voice-stage row (TSV: plugin, voice_type, fid, resp, status, orig_ms, synth_ms, atempo).
+pub struct DubVoiceRow {
+    plugin: str,
+    voice_type: str,
+    fid: str,
+    resp: str,
+    status: str,
+    orig_ms: u64,
+    synth_ms: u64,
+    atempo: str,
+}
+
+/// Serialize voice rows to TSV (header + escaped fields).
+pub fn voice_to_tsv(rows: Vec<DubVoiceRow>) -> str {
+    let out = "plugin\tvoice_type\tfid\tresp\tstatus\torig_ms\tsynth_ms\tatempo\n"
+    for r in rows {
+        out.push(esc_field(r.plugin))
+        out.push("\t")
+        out.push(esc_field(r.voice_type))
+        out.push("\t")
+        out.push(esc_field(r.fid))
+        out.push("\t")
+        out.push(esc_field(r.resp))
+        out.push("\t")
+        out.push(esc_field(r.status))
+        out.push("\t")
+        out.push(std.text.show(r.orig_ms))
+        out.push("\t")
+        out.push(std.text.show(r.synth_ms))
+        out.push("\t")
+        out.push(esc_field(r.atempo))
+        out.push("\n")
+    }
+    out
+}
+
+/// Human summary of a voice run (stdout): counts per status.
+pub fn voice_summary(rows: Vec<DubVoiceRow>) -> str {
+    let ok: u64 = 0
+    let cached: u64 = 0
+    let no_text: u64 = 0
+    let no_source: u64 = 0
+    let synth_error: u64 = 0
+    let atempo_error: u64 = 0
+    for r in rows {
+        if r.status == "ok" {
+            ok += 1
+        } else if r.status == "cached" {
+            cached += 1
+        } else if r.status == "no-text" {
+            no_text += 1
+        } else if r.status == "no-source" {
+            no_source += 1
+        } else if r.status == "synth-error" {
+            synth_error += 1
+        } else {
+            atempo_error += 1
+        }
+    }
+    "dub voice: total=${rows.len()} ok=${ok} cached=${cached} no-text=${no_text} no-source=${no_source} synth-error=${synth_error} final-error=${atempo_error}\n"
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -926,6 +1129,105 @@ test "align_to_tsv keeps the column count and align_summary counts" {
     assert s.contains("total=2")
     assert s.contains("ok=1")
     assert s.contains("empty=1")
+}
+
+test "wav_duration_ms reads fmt byte rate and data size" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(36 + 1000)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(44100)
+    b.push_u32_le(88200)
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(88200)
+    let raw = std.bytes.Bytes.into_vec(b)
+    match wav_duration_ms(raw) {
+        .Some(ms) => assert ms == 1000,
+        .None => assert false,
+    }
+    assert wav_duration_ms(std.bytes.of_str("not a riff at all!!")).is_none()
+    // fmt present but no data chunk -> None
+    let b3 = std.bytes.Bytes.new()
+    b3.push_str("RIFF")
+    b3.push_u32_le(28)
+    b3.push_str("WAVE")
+    b3.push_str("fmt ")
+    b3.push_u32_le(16)
+    b3.push_u16_le(1)
+    b3.push_u16_le(1)
+    b3.push_u32_le(44100)
+    b3.push_u32_le(88200)
+    b3.push_u16_le(2)
+    b3.push_u16_le(16)
+    assert wav_duration_ms(std.bytes.Bytes.into_vec(b3)).is_none()
+}
+
+test "atempo_plan fits, deviates and clamps" {
+    assert atempo_plan(1000, 1050, 20).is_none()
+    assert atempo_plan(1000, 950, 20).is_none()
+    assert atempo_plan(1000, 1500, 20) == .Some(150)
+    assert atempo_plan(1000, 300, 20) == .Some(50)
+    assert atempo_plan(1000, 5000, 20) == .Some(200)
+    assert atempo_plan(0, 500, 20).is_none()
+}
+
+test "format_atempo renders two decimals" {
+    assert format_atempo(54) == "0.54"
+    assert format_atempo(5) == "0.05"
+    assert format_atempo(135) == "1.35"
+    assert format_atempo(200) == "2.00"
+}
+
+test "parse_es_texts maps fid and resp to text" {
+    let t = "00010dcd\t1\tHola\n00014FA0\t2\tAdiós\textra\n"
+    let m = parse_es_texts(t)
+    match m.lookup("00010dcd:1") {
+        .Some(v) => assert v == "Hola",
+        .None => assert false,
+    }
+    match m.lookup("00014fa0:2") {
+        .Some(v) => assert v == "Adiós",
+        .None => assert false,
+    }
+    assert m.lookup("zzz:9").is_none()
+}
+
+test "pick_es_ref picks the first sorted audio file" {
+    provide { std.sys.MemFs } {
+        let ok: bool = try {
+            std.sys.Fs.make_dir_all("/es/dawnguard.esm/femalecommander")?
+            std.sys.Fs.write("/es/dawnguard.esm/femalecommander/zeta__00000002_1.fuz", std.bytes.of_str("x"))?
+            std.sys.Fs.write("/es/dawnguard.esm/femalecommander/alfa__00000001_1.fuz", std.bytes.of_str("x"))?
+            std.sys.Fs.write("/es/dawnguard.esm/femalecommander/notes.txt", std.bytes.of_str("x"))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert ok
+        match pick_es_ref("/es", "dawnguard.esm", "femalecommander") {
+            .Some(p) => assert p.ends_with("alfa__00000001_1.fuz"),
+            .None => assert false,
+        }
+        assert pick_es_ref("/es", "dawnguard.esm", "missing").is_none()
+    }
+}
+
+test "voice_to_tsv keeps the column count and voice_summary counts" {
+    let rows: Vec<DubVoiceRow> = []
+    rows.push(DubVoiceRow { plugin: "p", voice_type: "v", fid: "f", resp: "1", status: "ok", orig_ms: 1000, synth_ms: 900, atempo: "" })
+    rows.push(DubVoiceRow { plugin: "p", voice_type: "v", fid: "g", resp: "2", status: "no-text", orig_ms: 0, synth_ms: 0, atempo: "" })
+    let t = voice_to_tsv(rows)
+    assert t.starts_with("plugin\tvoice_type\tfid\tresp\tstatus\torig_ms\tsynth_ms\tatempo\n")
+    let line = t.split("\n")[1]
+    assert line.split("\t").len() == 8
+    let s = voice_summary(rows)
+    assert s.contains("total=2")
+    assert s.contains("ok=1")
+    assert s.contains("no-text=1")
 }
 
 test "build_inventory maps a synthetic plugin through scan, chain and text" {
