@@ -1,0 +1,638 @@
+﻿// Skyrim SE plugin (ESP/ESM/ESL) reading, text extraction, direct text patching and
+// structural verification. Pure Blood std; EET is not needed.
+namespace blood_sky_translate
+
+/// One subrecord: 4-char type + raw data (without NUL trimming).
+pub struct Sub {
+    st: str,
+    data: Vec<u8>,
+}
+
+/// One parsed record.
+pub struct Record {
+    sig: str,
+    flags: u32,
+    fid: u32,
+    subs: Vec<Sub>,
+}
+
+/// Patch statistics.
+pub struct PatchStats {
+    rec_changed: u64,
+    fields_changed: u64,
+    bytes_orig: u64,
+    bytes_out: u64,
+}
+
+// --------------------------------------------------------------------------- bytes
+pub fn u16_at(d: [u8], off: u64) -> u16 {
+    let lo: u16 = d[off].to_u16()
+    let hi: u16 = d[off + 1].to_u16()
+    lo | (hi << 8)
+}
+
+pub fn u32_at(d: [u8], off: u64) -> u32 {
+    let b0: u32 = d[off].to_u32()
+    let b1: u32 = d[off + 1].to_u32()
+    let b2: u32 = d[off + 2].to_u32()
+    let b3: u32 = d[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn put_u32_le(mut v: Vec<u8>, off: u64, x: u32) {
+    v[off] = (x & 0xFF).to_u8()
+    v[off + 1] = ((x >> 8) & 0xFF).to_u8()
+    v[off + 2] = ((x >> 16) & 0xFF).to_u8()
+    v[off + 3] = ((x >> 24) & 0xFF).to_u8()
+}
+
+pub fn ascii4(d: [u8], off: u64) -> str fails { std.Malformed } {
+    let sl = d[off..off + 4]
+    let s = std.text.from_utf8_slice(sl)?
+    s
+}
+
+fn is_grup(d: [u8], p: u64) -> bool {
+    d[p] == 71 && d[p + 1] == 82 && d[p + 2] == 85 && d[p + 3] == 80
+}
+
+// --------------------------------------------------------------------------- text heuristics
+fn is_alpha_like(c: u32) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 192
+}
+
+/// Subrecord types that hold translatable text (inline zstring or a 4-byte string ID).
+pub const TEXT_CHAMPS: [str; 11] = ["FULL", "NAM1", "NNAM", "DESC", "CNAM", "RNAM", "SHRT", "ITXT", "EPF2", "BPTN", "DNAM"]
+
+fn champ_in_text_champs(st: str) -> bool {
+    for c in TEXT_CHAMPS {
+        if c == st {
+            return true
+        }
+    }
+    false
+}
+
+fn champ_is_text(sig: str, st: str, data: [u8]) -> bool {
+    let text_champ = champ_in_text_champs(st) && !(st == "DNAM" && sig != "MGEF")
+    if !text_champ {
+        return false
+    }
+    let end: u64 = text_end(data)
+    if end == 0 {
+        return false
+    }
+    let s = std.text.from_utf8_slice(data[0..end]) ?? ""
+    if s.is_empty() {
+        return false
+    }
+    let letters: u64 = 0
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == 10 || c == 13 || c == 9 {
+            continue
+        }
+        if c < 32 || c == 127 {
+            return false
+        }
+        if is_alpha_like(c) {
+            letters += 1
+        }
+    }
+    // CNAM/DNAM/SHRT/RNAM/EPF2/ITXT/BPTN are binary in several record types
+    let needs_words = st == "CNAM" || st == "DNAM" || st == "SHRT" || st == "RNAM" || st == "EPF2" || st == "ITXT" || st == "BPTN"
+    if needs_words && letters < 2 {
+        return false
+    }
+    true
+}
+
+/// String IDs referenced by the 4-byte text fields of one record (localized plugins only:
+/// there the text fields hold a u32 pointing into strings/<stem>_<lang>.* instead of text).
+pub fn record_string_ids(r: Record) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in r.subs {
+        if champ_in_text_champs(s.st) && s.data.len() == 4 {
+            out.push(u32_at(s.data, 0))
+        }
+    }
+    out
+}
+
+fn text_end(data: [u8]) -> u64 {
+    let end: u64 = data.len()
+    while end > 0 && data[end - 1] == 0 {
+        end -= 1
+    }
+    end
+}
+
+pub fn decode_text(data: [u8]) -> str {
+    let end: u64 = text_end(data)
+    std.text.from_utf8_slice(data[0..end]) ?? ""
+}
+
+fn has_crlf(data: [u8]) -> bool {
+    let n = data.len()
+    if n < 2 {
+        return false
+    }
+    let i: u64 = 0
+    while i + 1 < n {
+        if data[i] == 13 && data[i + 1] == 10 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Punctuation normalization: "¿Qué ?" -> "¿Qué?", "¿ Qué" -> "¿Qué", "hola ," -> "hola,".
+pub fn normalize_punct(s: str) -> str {
+    let out = ""
+    let pending = ""
+    let skip = false
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == 32 || c == 9 {
+            if !skip {
+                std.text.push_scalar(mut pending, c)
+            }
+            continue
+        }
+        skip = false
+        let punct = c == 63 || c == 33 || c == 44 || c == 59 || c == 58
+        if punct {
+            pending = ""
+        } else if !pending.is_empty() {
+            out.push(pending)
+            pending = ""
+        }
+        std.text.push_scalar(mut out, c)
+        if c == 191 || c == 161 {
+            skip = true
+            pending = ""
+        }
+    }
+    if !pending.is_empty() {
+        out.push(pending)
+    }
+    out
+}
+
+// --------------------------------------------------------------------------- subrecords
+fn parse_subs(d: [u8], start: u64, end: u64) -> Vec<Sub> fails { std.Malformed } {
+    let out: Vec<Sub> = []
+    let q = start
+    let ext: Option<u64> = .None
+    while q + 6 <= end {
+        let st = ascii4(d, q)?
+        let sz = u16_at(d, q + 4).to_u64()
+        q += 6
+        if st == "XXXX" {
+            let e = u32_at(d, q).to_u64()
+            q += 4
+            ext = .Some(e)
+            continue
+        }
+        let n = match ext {
+            .Some(e) => e,
+            .None => sz,
+        }
+        ext = .None
+        if q + n > end {
+            break
+        }
+        let data: Vec<u8> = d[q..q + n].to_vec()
+        out.push(Sub { st, data })
+        q += n
+    }
+    out
+}
+
+fn build_subs(subs: Vec<Sub>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for s in subs {
+        let n = s.data.len()
+        if n > 65535 {
+            out.push_bytes(std.bytes.of_str("XXXX"))
+            out.push_u16_le(4)
+            out.push_u32_le(n.to_u32())
+            out.push_bytes(std.bytes.of_str(s.st))
+            out.push_u16_le(0)
+            out.push_bytes(s.data)
+        } else {
+            out.push_bytes(std.bytes.of_str(s.st))
+            out.push_u16_le(n.to_u16())
+            out.push_bytes(s.data)
+        }
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+
+// --------------------------------------------------------------------------- parse plugin
+pub fn parse_plugin(path: str) -> (Vec<Sub>, Vec<Record>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let data = std.sys.Fs.read(path)?
+    parse_plugin_bytes(data)?
+}
+
+pub fn parse_plugin_bytes(data: Vec<u8>) -> (Vec<Sub>, Vec<Record>) fails { std.Malformed, std.Overflow } {
+    let n = data.len()
+    if n < 24 {
+        fail std.Malformed { at: 0 }
+    }
+    let sig0 = ascii4(data, 0)?
+    if sig0 != "TES4" {
+        fail std.Malformed { at: 0 }
+    }
+    let tes4_size = u32_at(data, 4).to_u64()
+    let tes4_subs = parse_subs(data, 24, 24 + tes4_size)?
+    let recs: Vec<Record> = []
+    let p = 24 + tes4_size
+    while p < n {
+        if is_grup(data, p) {
+            p += 24
+            continue
+        }
+        if p + 24 > n {
+            break
+        }
+        let sig = ascii4(data, p)?
+        let dsize = u32_at(data, p + 4).to_u64()
+        let flags = u32_at(data, p + 8)
+        let fid = u32_at(data, p + 12)
+        let rp = p + 24
+        if rp + dsize > n {
+            break
+        }
+        let subs = if (flags & 0x40000) != 0 {
+            let raw = data[rp..rp + dsize].to_vec()
+            let payload = inflate_record(raw)?
+            parse_subs(payload, 0, payload.len())?
+        } else {
+            parse_subs(data, rp, rp + dsize)?
+        }
+        recs.push(Record { sig, flags, fid, subs })
+        p = rp + dsize
+    }
+    (tes4_subs, recs)
+}
+
+/// Decompress one plugin record payload: u32 size + zlib stream -> raw subrecords.
+pub fn inflate_record(raw: Vec<u8>) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    if raw.len() < 10 {
+        fail std.Malformed { at: 0 }
+    }
+    let expected: u64 = u32_at(raw, 0).to_u64()
+    // payload = u32 size + zlib stream (2 byte header, raw deflate, 4 byte adler32)
+    let body = raw[6..raw.len() - 4]
+    let opts = std.compress.deflate.Options { max_out: expected + 1, max_blocks: 1_000_000, size_hint: expected }
+    let out = std.compress.deflate.inflate(body, opts) catch { _ => fail std.Malformed { at: 2 } }
+    out
+}
+
+/// Compress raw subrecords into a plugin record payload (u32 size + zlib stream).
+pub fn deflate_record(payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(payload.len().to_u32())
+    let z = std.compress.deflate.deflate_zlib(payload)
+    out.push_bytes(z)
+    std.bytes.Bytes.into_vec(out)
+}
+
+// --------------------------------------------------------------------------- extract
+/// Load the English companion string table(s) next to a localized plugin into an
+/// id -> text map (first table wins on duplicate ids).
+fn load_companion_en_ids(plugin_path: str, mut ids: Map<u32, str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let info = discover_companion_tables(plugin_path)?
+    for ext in STRING_EXTS {
+        match find_companion_table(info.tables.clone(), "english", ext) {
+            .Some(t) => {
+                let rows = companion_table_rows(t)?
+                for r in rows {
+                    match ids.lookup(r.0) {
+                        .Some(_) => {}
+                        .None => ids.insert(r.0, r.1.clone()),
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn extract_lines(esp_path: str) -> Vec<Line> needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let (_, recs) = parse_plugin(esp_path)?
+    let localized = plugin_is_localized(esp_path)?
+    let ids = Map.new<u32, str>()
+    if localized {
+        // best effort: a broken companion table must not kill the whole extraction
+        try {
+            load_companion_en_ids(esp_path, mut ids)?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot read companion strings tables next to the plugin"),
+            std.Malformed { .. } => std.sys.Stdio.eprintln("warning: companion English strings table is malformed"),
+            std.Overflow { .. } => std.sys.Stdio.eprintln("warning: companion strings table overflow"),
+        }
+    }
+    let out: Vec<Line> = []
+    for r in recs {
+        collect_lines(r, ids, localized, mut out)
+    }
+    out
+}
+
+pub fn collect_lines(r: Record, ids: Map<u32, str>, localized: bool, mut out: Vec<Line>) {
+    let seen = Map.new<str, u32>()
+    for s in r.subs {
+        let occ = seen.lookup(s.st) ?? 0
+        seen.insert(s.st.clone(), occ + 1)
+        if champ_is_text(r.sig, s.st, s.data) {
+            out.push(Line {
+                sig: r.sig.clone(),
+                fid: r.fid,
+                champ: s.st.clone(),
+                occ,
+                status: "todo",
+                source: decode_text(s.data),
+                target: "",
+                sid: 0,
+            })
+        } else if localized && champ_in_text_champs(s.st) && s.data.len() == 4 {
+            // localized plugin: the field holds a string ID; resolve it through the EN table
+            let id = u32_at(s.data, 0)
+            match ids.lookup(id) {
+                .Some(txt) => {
+                    if !txt.is_empty() {
+                        out.push(Line {
+                            sig: r.sig.clone(),
+                            fid: r.fid,
+                            champ: s.st.clone(),
+                            occ,
+                            status: "todo",
+                            source: txt,
+                            target: "",
+                            sid: id,
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+/// Build patch changes: "SIG:HEX8" -> "CHAMP:occ" -> new text.
+/// String-ID lines (sid != 0) are skipped: a localized plugin keeps its 4-byte IDs and its
+/// text is translated through the string tables (strings-translate), never inline.
+pub fn changes_from_lines(lines: Vec<Line>) -> Map<str, Map<str, str>> {
+    let cur: Map<str, Map<str, str>> = Map.new()
+    for l in lines {
+        if l.sid != 0 {
+            continue
+        }
+        if l.status == "ignored" || l.target.is_empty() || l.target == l.source {
+            continue
+        }
+        let rec_key = "${l.sig}:${hex8(l.fid)}"
+        let field_key = "${l.champ}:${l.occ}"
+        let inner = cur.lookup(rec_key) ?? Map.new<str, str>()
+        inner.insert(field_key, l.target.clone())
+        cur.insert(rec_key, inner)
+    }
+    cur
+}
+
+// --------------------------------------------------------------------------- patch
+fn apply_record(raw: [u8], sig: str, chmap: Option<Map<str, str>>, fix: bool) -> (Option<Vec<u8>>, u64) fails { std.Malformed } {
+    let subs = parse_subs(raw, 0, raw.len())?
+    let seen = Map.new<str, u32>()
+    let out_subs: Vec<Sub> = []
+    let changed: u64 = 0
+    for s in subs {
+        let occ = seen.lookup(s.st) ?? 0
+        seen.insert(s.st.clone(), occ + 1)
+        let field_key = "${s.st}:${occ}"
+        let new_text: Option<str> = match chmap {
+            .Some(m) => m.lookup(field_key),
+            .None => .None,
+        }
+        let new_data: Option<Vec<u8>> = match new_text {
+            .Some(tr) => {
+                let txt = tr.replace("\r\n", "\n").replace("\r", "\n")
+                let adapted = if has_crlf(s.data) { txt.replace("\n", "\r\n") } else { txt }
+                let nb = std.bytes.of_str(adapted)
+                nb.push(0)
+                if nb != s.data { .Some(nb) } else { .None }
+            }
+            .None => {
+                if fix && champ_is_text(sig, s.st, s.data) {
+                    let had_nul = s.data.len() > 0 && s.data[s.data.len() - 1] == 0
+                    let txt = decode_text(s.data)
+                    let fixed = normalize_punct(txt)
+                    if fixed != txt {
+                        let nb = std.bytes.of_str(fixed)
+                        if had_nul {
+                            nb.push(0)
+                        }
+                        .Some(nb)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            }
+        }
+        match new_data {
+            .Some(nb) => {
+                out_subs.push(Sub { st: s.st.clone(), data: nb })
+                changed += 1
+            }
+            .None => out_subs.push(Sub { st: s.st.clone(), data: s.data.clone() }),
+        }
+    }
+    if changed == 0 {
+        (.None, 0)
+    } else {
+        (.Some(build_subs(out_subs)), changed)
+    }
+}
+
+fn rewrite_range(data: [u8], a: u64, b: u64, changes: Map<str, Map<str, str>>, fix: bool, mut st: PatchStats) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let out = std.bytes.Bytes.new()
+    let q = a
+    while q < b {
+        if is_grup(data, q) {
+            let gsize = u32_at(data, q + 4).to_u64()
+            let inner = rewrite_range(data, q + 24, q + gsize, changes, fix, mut st)?
+            let hdr = data[q..q + 24].to_vec()
+            put_u32_le(mut hdr, 4, (24 + inner.len()).to_u32())
+            out.push_bytes(hdr)
+            out.push_bytes(inner)
+            q += gsize
+            continue
+        }
+        let sig = ascii4(data, q)?
+        let dsize = u32_at(data, q + 4).to_u64()
+        let flags = u32_at(data, q + 8)
+        let fid = u32_at(data, q + 12)
+        let rp = q + 24
+        let rend = rp + dsize
+        let rec_key = "${sig}:${hex8(fid)}"
+        let chmap = changes.lookup(rec_key)
+        let do_work = match chmap {
+            .Some(_) => true,
+            .None => fix,
+        }
+        if do_work {
+            let raw = data[rp..rend].to_vec()
+            let comp = (flags & 0x40000) != 0
+            let payload = if comp { inflate_record(raw)? } else { raw }
+            let (maybe_payload, cnt) = apply_record(payload, sig, chmap, fix)?
+            match maybe_payload {
+                .Some(np) => {
+                    let new_raw = if comp { deflate_record(np) } else { np }
+                    let hdr = data[q..q + 24].to_vec()
+                    put_u32_le(mut hdr, 4, new_raw.len().to_u32())
+                    out.push_bytes(hdr)
+                    out.push_bytes(new_raw)
+                    st.rec_changed += 1
+                    st.fields_changed += cnt
+                    q = rend
+                    continue
+                }
+                .None => {}
+            }
+        }
+        let old = data[q..rend].to_vec()
+        out.push_bytes(old)
+        q = rend
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Rewrite a plugin applying text changes. Returns stats.
+pub fn patch_plugin(original_path: str, out_path: str, changes: Map<str, Map<str, str>>, fix_punct: bool) -> PatchStats needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let data = std.sys.Fs.read(original_path)?
+    let n = data.len()
+    if n < 24 {
+        fail std.Malformed { at: 0 }
+    }
+    let tes4_size = u32_at(data, 4).to_u64()
+    let head = data[0..24 + tes4_size].to_vec()
+    let st = PatchStats { rec_changed: 0, fields_changed: 0, bytes_orig: n, bytes_out: 0 }
+    let body = rewrite_range(data, 24 + tes4_size, n, changes, fix_punct, mut st)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(head)
+    out.push_bytes(body)
+    let outv = std.bytes.Bytes.into_vec(out)
+    st.bytes_out = outv.len()
+    std.sys.Fs.write(out_path, outv)?
+    st
+}
+
+// --------------------------------------------------------------------------- verify
+pub fn verify_plugin(original_path: str, translated_path: str, show: u64) -> (bool, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let (t4a, ra) = parse_plugin(original_path)?
+    let (t4b, rb) = parse_plugin(translated_path)?
+    let rep = "records: original=${ra.len()} translated=${rb.len()}\n"
+    let ok = ra.len() == rb.len()
+    if !ok {
+        rep.push("FAIL: record count differs\n")
+    }
+    if t4a.len() != t4b.len() {
+        rep.push("NOTE: TES4 header differs\n")
+    }
+    let same_seq = ra.len() == rb.len()
+    let limit = std.num.min(ra.len(), rb.len())
+    let changed: u64 = 0
+    let layout_diffs: u64 = 0
+    let shown: u64 = 0
+    let i: u64 = 0
+    while i < limit {
+        let a = ra[i]
+        let b = rb[i]
+        if a.sig != b.sig || a.fid != b.fid {
+            same_seq = false
+        }
+        if a.subs.len() != b.subs.len() {
+            layout_diffs += 1
+            changed += 1
+            i += 1
+            continue
+        }
+        let rec_diff = false
+        let j: u64 = 0
+        while j < a.subs.len() {
+            let sa = a.subs[j]
+            let sb = b.subs[j]
+            if sa.st != sb.st {
+                layout_diffs += 1
+                rec_diff = true
+                break
+            }
+            if sa.data != sb.data {
+                rec_diff = true
+                if shown < show {
+                    rep.push("  ${a.sig} ${hex8(a.fid)} ${sa.st}: ${quote_excerpt(decode_text(sa.data))} -> ${quote_excerpt(decode_text(sb.data))}\n")
+                    shown += 1
+                }
+            }
+            j += 1
+        }
+        if rec_diff {
+            changed += 1
+        }
+        i += 1
+    }
+    if !same_seq {
+        rep.push("FAIL: (signature, FormID) sequence differs\n")
+    }
+    rep.push("changed records: ${changed} | layout diffs: ${layout_diffs}\n")
+    let good = ok && same_seq && layout_diffs == 0
+    if good {
+        rep.push("RESULT: OK\n")
+    } else {
+        rep.push("RESULT: CHECK\n")
+    }
+    (good, rep)
+}
+
+fn quote_excerpt(s: str) -> str {
+    let t = s.replace("\r", " ").replace("\n", " ")
+    if t.len() > 70 {
+        t[0..70].clone()
+    } else {
+        t
+    }
+}
+
+test "u16/u32 little endian" {
+    let b: Vec<u8> = [0x34, 0x12, 0x78, 0x56, 0x34, 0x12]
+    assert u16_at(b, 0) == 0x1234
+    assert u32_at(b, 0) == 0x56781234
+    assert u32_at(b, 2) == 0x12345678
+}
+
+test "text heuristics reject binary CNAM and keep FULL" {
+    assert champ_is_text("QUST", "FULL", std.bytes.of_str("Return to Esbern\0"))
+    let bin: Vec<u8> = [0x1f, 0x3f, 0x07, 0x00]
+    assert !champ_is_text("NPC_", "CNAM", bin)
+    assert !champ_is_text("NPC_", "MODL", std.bytes.of_str("a.nif"))
+}
+
+test "normalize punctuation fixes French-style spacing" {
+    assert normalize_punct("¿Dónde estabas ?") == "¿Dónde estabas?"
+    assert normalize_punct("¿ Qué pasa ?") == "¿Qué pasa?"
+    assert normalize_punct("Hola , amigo ; sí : claro") == "Hola, amigo; sí: claro"
+    assert normalize_punct("Normal (texto) ... bien") == "Normal (texto) ... bien"
+}
+
+test "deflate_record roundtrip through inflate_record" {
+    let payload = std.bytes.of_str("FULL\x05\x00hello")
+    let raw = deflate_record(payload)
+    assert raw.len() > payload.len()
+    let back = inflate_record(raw)?
+    assert back == payload
+}

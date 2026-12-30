@@ -1,0 +1,630 @@
+﻿// Skyrim localized string tables (.strings / .dlstrings / .ilstrings), official EN -> ES
+// glossary building from game files, and companion-BSA discovery next to a plugin.
+namespace blood_sky_translate
+
+pub const GLOSSARY_PLUGINS: [str; 5] = ["skyrim", "update", "dawnguard", "hearthfires", "dragonborn"]
+pub const STRING_EXTS: [str; 3] = [".strings", ".dlstrings", ".ilstrings"]
+
+// --------------------------------------------------------------------------- string tables
+/// Parse one localized string table into (id, text) pairs in file order.
+/// Layout: u32 count, u32 dataSize, count * (u32 id, u32 offset) from data start; data start is
+/// 8 + count * 8. .strings entries are NUL-terminated; .dlstrings/.ilstrings entries are
+/// u32 length (including NUL) followed by bytes.
+pub fn parse_strings_table(data: [u8], ext: str) -> Vec<(u32, str)> fails { std.Malformed, std.Overflow } {
+    let n = data.len()
+    if n < 8 {
+        fail std.Malformed { at: 0 }
+    }
+    let count = u32_at(data, 0).to_u64()
+    let data_start = 8 + count * 8
+    if data_start > n {
+        fail std.Malformed { at: 4 }
+    }
+    let is_strings = ext == ".strings"
+    let out: Vec<(u32, str)> = []
+    let i: u64 = 0
+    while i < count {
+        let sid = u32_at(data, 8 + i * 8)
+        let off = u32_at(data, 8 + i * 8 + 4).to_u64()
+        let p = data_start + off
+        if p < n {
+            if is_strings {
+                let end = p
+                while end < n && data[end] != 0 {
+                    end += 1
+                }
+                let text = std.text.from_utf8_lossy(data[p..end])
+                out.push((sid, text))
+            } else if p + 4 <= n {
+                let ln = u32_at(data, p).to_u64()
+                let a = p + 4
+                let b = std.num.min(a + ln, n)
+                let e = b
+                while e > a && data[e - 1] == 0 {
+                    e -= 1
+                }
+                let text = std.text.from_utf8_lossy(data[a..e])
+                out.push((sid, text))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Add EN/ES string-table pairs to the glossary, deduping by lowercased trimmed EN.
+fn add_table_pairs(en: Vec<(u32, str)>, es: Vec<(u32, str)>, mut seen: Set<str>, mut out: Vec<(str, str)>) {
+    let es_map = Map.new<u32, str>()
+    for e in es {
+        es_map.insert(e.0, e.1.clone())
+    }
+    for a in en {
+        let src = a.1.trim()
+        if src.is_empty() {
+            continue
+        }
+        match es_map.lookup(a.0) {
+            .Some(dst) => {
+                if dst.is_empty() {
+                    continue
+                }
+                let key = std.text.ascii_lower_str(src)
+                if seen.contains(key) {
+                    continue
+                }
+                seen.insert(key)
+                out.push((src.clone(), dst.trim().clone()))
+            }
+            .None => {}
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- bsa glossary (vanilla / any dir)
+/// Build (EN, ES) pairs from the game's own string tables inside Skyrim - Interface.bsa.
+pub fn build_glossary_from_bsa(bsa_path: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let data = std.sys.Fs.read(bsa_path)?
+    let files = bsa_files(data)?
+    let seen = Set.new<str>()
+    let out: Vec<(str, str)> = []
+    for plug in GLOSSARY_PLUGINS {
+        for ext in STRING_EXTS {
+            let en_name = "${plug}_english${ext}"
+            let es_name = "${plug}_spanish${ext}"
+            let f_en = bsa_find(files.clone(), "strings", en_name)
+            let f_es = bsa_find(files.clone(), "strings", es_name)
+            match f_en {
+                .Some(a) => {
+                    match f_es {
+                        .Some(b) => {
+                            let a_bytes = bsa_file_bytes(data, a)?
+                            let b_bytes = bsa_file_bytes(data, b)?
+                            let en = parse_strings_table(a_bytes, ext)?
+                            let es = parse_strings_table(b_bytes, ext)?
+                            add_table_pairs(en, es, mut seen, mut out)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    out
+}
+
+/// Build (EN, ES) pairs from loose extracted string tables in `dir`.
+pub fn build_glossary_from_dir(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.Malformed, std.Overflow } {
+    let seen = Set.new<str>()
+    let out: Vec<(str, str)> = []
+    for plug in GLOSSARY_PLUGINS {
+        for ext in STRING_EXTS {
+            let en_path = "${dir}\\${plug}_english${ext}"
+            let es_path = "${dir}\\${plug}_spanish${ext}"
+            let en_bytes = read_if_present(en_path)
+            let es_bytes = read_if_present(es_path)
+            match en_bytes {
+                .Some(eb) => {
+                    match es_bytes {
+                        .Some(sb) => {
+                            let en = parse_strings_table(eb, ext)?
+                            let es = parse_strings_table(sb, ext)?
+                            add_table_pairs(en, es, mut seen, mut out)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    out
+}
+
+/// Read a file if it exists; None when missing or unreadable.
+pub fn read_if_present(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        let d = std.sys.Fs.read(path)?
+        .Some(d)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Split a string-table file name into (stem, lang, ext). `lang` is the token between the
+/// last `_` and the extension (english, spanish, french, ...). None if it doesn't look like one.
+pub fn split_table_name(name: str) -> Option<(str, str, str)> {
+    let l = std.text.ascii_lower_str(name)
+    for ext in STRING_EXTS {
+        if l.ends_with(ext) {
+            let base = l[0..l.len() - ext.len()].clone()
+            let cut: u64 = base.len()
+            let j: u64 = base.len()
+            let found = false
+            while j > 0 {
+                j -= 1
+                if base.byte(j) == 95 && j > 0 && j + 1 < base.len() {
+                    cut = j
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return .None
+            }
+            let stem = base[0..cut].clone()
+            let lang = base[cut + 1..base.len()].clone()
+            if stem.is_empty() || lang.is_empty() {
+                return .None
+            }
+            return .Some((stem.clone(), lang.clone(), ext.clone()))
+        }
+    }
+    .None
+}
+
+/// Add every English/Spanish table pair found inside one BSA on disk (any plugin stems).
+fn collect_pairs_from_bsa_file(path: str, mut seen: Set<str>, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let maybe: Option<Vec<BsaFile>> = try {
+        .Some(bsa_directory_from_file(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match maybe {
+        .Some(files) => {
+            let eng = Map.new<str, BsaFile>()
+            let spa = Map.new<str, BsaFile>()
+            for f in files {
+                if std.text.ascii_lower_str(f.folder) != "strings" {
+                    continue
+                }
+                match split_table_name(f.name) {
+                    .Some(info) => {
+                        let key = "${info.0}:${info.2}"
+                        if info.1 == "english" {
+                            eng.insert(key, BsaFile { folder: f.folder.clone(), name: f.name.clone(), size: f.size, offset: f.offset, compressed: f.compressed })
+                        } else if info.1 == "spanish" {
+                            spa.insert(key, BsaFile { folder: f.folder.clone(), name: f.name.clone(), size: f.size, offset: f.offset, compressed: f.compressed })
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            for key in eng.keys_view() {
+                match spa.lookup(key) {
+                    .Some(sf) => {
+                        let ef = eng.lookup(key) ?? BsaFile { folder: "strings", name: "", size: 0, offset: 0, compressed: false }
+                        let real_ext = extension_of(sf.name)
+                        match try_entry(path, ef) {
+                            .Some(ebv) => {
+                                match try_entry(path, sf) {
+                                    .Some(sbv) => {
+                                        match try_parse_table(ebv, real_ext) {
+                                            .Some(en_rows) => {
+                                                match try_parse_table(sbv, real_ext) {
+                                                    .Some(es_rows) => add_table_pairs(en_rows, es_rows, mut seen, mut out),
+                                                    .None => {}
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+fn try_entry(path: str, f: BsaFile) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(bsa_entry_from_file(path, f)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn try_parse_table(bytes: Vec<u8>, ext: str) -> Option<Vec<(u32, str)>> {
+    try {
+        .Some(parse_strings_table(bytes, ext)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+fn extension_of(name: str) -> str {
+    let l = std.text.ascii_lower_str(name)
+    for ext in STRING_EXTS {
+        if l.ends_with(ext) {
+            return ext
+        }
+    }
+    ""
+}
+
+/// Scan every `*.bsa` in `dir` and build the EN -> ES glossary from all string tables found.
+pub fn build_glossary_from_bsa_dir(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let seen = Set.new<str>()
+    let out: Vec<(str, str)> = []
+    for e in entries {
+        if std.text.ascii_lower_str(e.name).ends_with(".bsa") {
+            let path = join_path(dir, e.name.clone())
+            collect_pairs_from_bsa_file(path, mut seen, mut out)
+        }
+    }
+    out
+}
+
+// --------------------------------------------------------------------------- companion tables next to a plugin
+pub fn join_path(dir: str, name: str) -> str {
+    if dir.is_empty() || dir == "." {
+        name.clone()
+    } else if dir.ends_with("\\") || dir.ends_with("/") {
+        "${dir}${name}"
+    } else {
+        "${dir}\\${name}"
+    }
+}
+
+/// Folder containing `path` ("" or "." when there is no separator).
+pub fn dir_of(path: str) -> str {
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92 || b == 47 {
+            idx = .Some(i)
+        }
+        i += 1
+    }
+    match idx {
+        .Some(k) => if k == 0 { "\\".clone() } else { path[0..k].clone() },
+        .None => ".".clone(),
+    }
+}
+
+/// File name without directory.
+pub fn base_name(path: str) -> str {
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92 || b == 47 {
+            idx = .Some(i)
+        }
+        i += 1
+    }
+    match idx {
+        .Some(k) => path[k + 1..path.len()].clone(),
+        .None => path.clone(),
+    }
+}
+
+/// Lowercased plugin stem: file name without extension (mod.esp -> mod, Mod.ESL -> mod).
+pub fn plugin_stem(path: str) -> str {
+    let base = base_name(path)
+    let cut: u64 = base.len()
+    let j: u64 = base.len()
+    while j > 0 {
+        j -= 1
+        if base.byte(j) == 46 {
+            cut = j
+            break
+        }
+    }
+    std.text.ascii_lower_str(base[0..cut].clone())
+}
+
+/// Table language and extension for `<stem>_<lang><ext>`; None if not for this plugin or not a table.
+pub fn table_lang_ext(name: str, stem: str) -> Option<(str, str)> {
+    let l = std.text.ascii_lower_str(name)
+    let prefix = "${stem}_"
+    if !l.starts_with(prefix) {
+        return .None
+    }
+    let rest = l[prefix.len()..l.len()].clone()
+    for ext in STRING_EXTS {
+        if rest.ends_with(ext) {
+            let lang = rest[0..rest.len() - ext.len()].clone()
+            if !lang.is_empty() && !lang.contains("_") {
+                return .Some((lang.clone(), ext.clone()))
+            }
+        }
+    }
+    .None
+}
+
+pub struct CompanionTable {
+    lang: str,
+    ext: str,
+    source: str,   // "bsa" or "loose"
+    path: str,
+    offset: u64,
+    size: u64,
+    compressed: bool,
+}
+
+pub struct CompanionInfo {
+    stem: str,
+    folder: str,
+    bsas_scanned: u64,
+    bsas_skipped: u64,
+    tables: Vec<CompanionTable>,
+}
+
+fn to_bsa_file(t: CompanionTable) -> BsaFile {
+    BsaFile { folder: "strings", name: "", size: t.size, offset: t.offset, compressed: t.compressed }
+}
+
+fn companion_table_bytes(t: CompanionTable) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if t.source == "bsa" {
+        bsa_entry_from_file(t.path, to_bsa_file(t))?
+    } else {
+        std.sys.Fs.read(t.path)?
+    }
+}
+
+/// Find a companion table by language and extension.
+pub fn find_companion_table(tables: Vec<CompanionTable>, lang: str, ext: str) -> Option<CompanionTable> {
+    for t in tables {
+        if t.lang == lang && t.ext == ext {
+            return .Some(CompanionTable { lang: t.lang.clone(), ext: t.ext.clone(), source: t.source.clone(), path: t.path.clone(), offset: t.offset, size: t.size, compressed: t.compressed })
+        }
+    }
+    .None
+}
+
+/// Parsed rows of one companion table (BSA entry or loose file).
+pub fn companion_table_rows(t: CompanionTable) -> Vec<(u32, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let bytes = companion_table_bytes(t)?
+    parse_strings_table(bytes, t.ext)?
+}
+
+/// Look next to `plugin_path` for string tables for this plugin:
+///  - every `*.bsa` in the same folder (any filename or suffix: `Mod.bsa`, `Mod - Textures.bsa`, ...)
+///    whose directory has `strings/<stem>_<lang>.<ext>` entries;
+///  - loose files inside a `strings` subfolder (any case).
+/// Matching is by table content (plugin stem), never by the BSA file name.
+pub fn discover_companion_tables(plugin_path: str) -> CompanionInfo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = dir_of(plugin_path)
+    let stem = plugin_stem(plugin_path)
+    let info = CompanionInfo { stem: stem.clone(), folder: folder.clone(), bsas_scanned: 0, bsas_skipped: 0, tables: [] }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(folder)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match entries_opt {
+        .Some(list) => {
+            for e in list {
+                let lname = std.text.ascii_lower_str(e.name)
+                if lname.ends_with(".bsa") {
+                    let bsa_path = join_path(folder, e.name.clone())
+                    let maybe: Option<Vec<BsaFile>> = try { .Some(bsa_directory_from_file(bsa_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                    match maybe {
+                        .Some(files) => {
+                            info.bsas_scanned += 1
+                            for f in files {
+                                if std.text.ascii_lower_str(f.folder) != "strings" {
+                                    continue
+                                }
+                                match table_lang_ext(f.name, stem) {
+                                    .Some(le) => {
+                                        info.tables.push(CompanionTable {
+                                            lang: le.0,
+                                            ext: le.1,
+                                            source: "bsa",
+                                            path: bsa_path.clone(),
+                                            offset: f.offset,
+                                            size: f.size,
+                                            compressed: f.compressed,
+                                        })
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {
+                            info.bsas_skipped += 1
+                        }
+                    }
+                } else if lname == "strings" {
+                    let sdir = join_path(folder, e.name.clone())
+                    let maybe: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(sdir)?) } catch { std.sys.IoError { .. } => .None }
+                    match maybe {
+                        .Some(sfiles) => {
+                            for f in sfiles {
+                                match table_lang_ext(f.name, stem) {
+                                    .Some(le) => {
+                                        info.tables.push(CompanionTable {
+                                            lang: le.0,
+                                            ext: le.1,
+                                            source: "loose",
+                                            path: join_path(sdir, f.name.clone()),
+                                            offset: 0,
+                                            size: 0,
+                                            compressed: false,
+                                        })
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    info
+}
+
+/// Official EN -> ES pairs from the companion BSAs / loose strings next to an ESP.
+/// Also returns the discovery report (tables found, BSAs scanned).
+pub fn official_pairs_from_companion(plugin_path: str) -> (Vec<(str, str)>, CompanionInfo) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let info = discover_companion_tables(plugin_path)?
+    let seen = Set.new<str>()
+    let out: Vec<(str, str)> = []
+    for ext in STRING_EXTS {
+        let en = find_companion_table(info.tables.clone(), "english", ext)
+        let es = find_companion_table(info.tables.clone(), "spanish", ext)
+        match en {
+            .Some(a) => {
+                match es {
+                    .Some(b) => {
+                        let eb = companion_table_bytes(a)?
+                        let sb = companion_table_bytes(b)?
+                        let en_rows = parse_strings_table(eb, ext)?
+                        let es_rows = parse_strings_table(sb, ext)?
+                        add_table_pairs(en_rows, es_rows, mut seen, mut out)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    (out, info)
+}
+
+/// True when the plugin's TES4 record has the Localized flag (0x80): its text fields hold
+/// string IDs resolved from external `strings/<plugin>_<lang>.*` tables instead of inline text.
+pub fn plugin_is_localized(plugin_path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = read_file_range(plugin_path, 0, 12)?
+    if head.len() < 12 {
+        return false
+    }
+    let flags = u32_at(head, 8)
+    (flags & 0x80) != 0
+}
+
+// --------------------------------------------------------------------------- synthetic tables for tests
+fn strings_push_u32(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 24) & 0xFF).to_u8())
+}
+
+/// Serialize (id, text) rows to a string-table file: `.strings` uses NUL-terminated entries,
+/// `.dlstrings`/`.ilstrings` use u32 length (including NUL) + bytes. Header: u32 count +
+/// u32 data size, then count (id u32, offset u32) index pairs.
+pub fn write_strings_table(entries: Vec<(u32, str)>, ext: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    let index: Vec<(u32, u32)> = []
+    for e in entries {
+        let off: u32 = body.len().to_u32()
+        index.push((e.0, off))
+        if ext == ".strings" {
+            for b in std.bytes.of_str(e.1) {
+                body.push(b)
+            }
+            body.push(0)
+        } else {
+            let b = std.bytes.of_str(e.1)
+            let ln: u32 = b.len().to_u32() + 1
+            strings_push_u32(mut body, ln)
+            for x in b {
+                body.push(x)
+            }
+            body.push(0)
+        }
+    }
+    let out: Vec<u8> = []
+    let count: u32 = index.len().to_u32()
+    strings_push_u32(mut out, count)
+    strings_push_u32(mut out, body.len().to_u32())
+    for p in index {
+        strings_push_u32(mut out, p.0)
+        strings_push_u32(mut out, p.1)
+    }
+    for x in body {
+        out.push(x)
+    }
+    out
+}
+
+test "parse .strings and .dlstrings tables" {
+    let s = write_strings_table([(1, "Whiterun"), (7, "Farengar")], ".strings")
+    let rows = parse_strings_table(s, ".strings")?
+    assert rows.len() == 2
+    assert rows[0].0 == 1 && rows[0].1 == "Whiterun"
+    assert rows[1].0 == 7 && rows[1].1 == "Farengar"
+    let d = write_strings_table([(2, "Windhelm"), (9, "Dragonborn")], ".dlstrings")
+    let rows2 = parse_strings_table(d, ".dlstrings")?
+    assert rows2.len() == 2
+    assert rows2[0].0 == 2 && rows2[0].1 == "Windhelm"
+    assert rows2[1].1 == "Dragonborn"
+}
+
+test "write_strings_table roundtrips every extension" {
+    let entries: Vec<(u32, str)> = [(5, "Forza"), (11, "cambio de tiempo"), (42, "")]
+    for ext in STRING_EXTS {
+        let bytes = write_strings_table(entries.clone(), ext)
+        let back = parse_strings_table(bytes, ext)?
+        assert back.len() == 3
+        assert back[0].0 == 5 && back[0].1 == "Forza"
+        assert back[1].0 == 11 && back[1].1 == "cambio de tiempo"
+        assert back[2].0 == 42 && back[2].1 == ""
+    }
+}
+
+test "add_table_pairs pairs by id and dedups by source text" {
+    let seen = Set.new<str>()
+    let out: Vec<(str, str)> = []
+    add_table_pairs(
+        [(1, "Whiterun"), (2, "Whiterun"), (3, "  "), (4, "Riften")],
+        [(1, "Carrera Blanca"), (2, "Otra"), (4, "Riften")],
+        mut seen,
+        mut out,
+    )
+    assert out.len() == 2
+    assert out[0].0 == "Whiterun" && out[0].1 == "Carrera Blanca"
+    assert out[1].0 == "Riften" && out[1].1 == "Riften"
+}
+
+test "plugin stem, dir, table matching and split names" {
+    assert plugin_stem(r"E:\mo2\mods\My Mod\My Mod - Main.esp") == "my mod - main"
+    assert dir_of(r"E:\mo2\mods\My Mod\My Mod.esp") == r"E:\mo2\mods\My Mod"
+    assert base_name(r"E:\mo2\mods\My Mod\My Mod.esp") == "My Mod.esp"
+    assert table_lang_ext("MyMod_Spanish.strings", "mymod") == .Some(("spanish", ".strings"))
+    assert table_lang_ext("MyMod_English.dlstrings", "mymod") == .Some(("english", ".dlstrings"))
+    assert table_lang_ext("OtherMod_English.strings", "mymod") == .None
+    assert table_lang_ext("MyMod_English.strings", "my") == .None
+    assert split_table_name("ccbgssse001-fish_english.strings") == .Some(("ccbgssse001-fish", "english", ".strings"))
+    assert split_table_name("_resourcepack_spanish.ilstrings") == .Some(("_resourcepack", "spanish", ".ilstrings"))
+}

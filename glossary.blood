@@ -1,0 +1,104 @@
+﻿// Official Skyrim glossary: build a TSV from skyrim-glossary.json (EN -> ES pairs extracted
+// from the game's own Spanish strings) and look terms up.
+namespace blood_sky_translate
+
+/// Parse the glossary JSON: { source: { id: [en, es], ... }, ... }.
+/// Returns (en, es) pairs, first occurrence of each lowercased EN wins.
+pub fn parse_glossary_json(text: str) -> Vec<(str, str)> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<(str, str)> = []
+    let seen = Set.new<str>()
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let done = false
+    while !done {
+        let f = root.next_field()?
+        let fld = match f {
+            .Some(x) => x,
+            .None => break,
+        }
+        let inner = fld.value
+        let inner_done = false
+        while !inner_done {
+            let sf = inner.next_field()?
+            let s = match sf {
+                .Some(x) => x,
+                .None => break,
+            }
+            let arr = s.value
+            let e1 = arr.next_elem()?   // [en, es]
+            let e2 = arr.next_elem()?
+            match e1 {
+                .Some(c1) => {
+                    match e2 {
+                        .Some(c2) => {
+                            let en = c1.as_str()?
+                            let es = c2.as_str()?
+                            let key = std.text.ascii_lower_str(en.trim())
+                            if !key.is_empty() && !seen.contains(key) {
+                                seen.insert(key)
+                                out.push((en.trim().clone(), es.trim().clone()))
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    out
+}
+
+/// Serialize (en, es) pairs to escaped TSV lines.
+pub fn pairs_to_tsv(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for p in pairs {
+        out.push(esc_field(p.0))
+        out.push("\t")
+        out.push(esc_field(p.1))
+        out.push("\n")
+    }
+    out
+}
+
+/// Load a glossary TSV into a lowercased-EN -> ES map.
+pub fn load_glossary_tsv(text: str) -> Map<str, str> fails { std.Malformed, std.Overflow } {
+    let m = Map.new<str, str>()
+    for raw in text.split("\n") {
+        if raw.trim().is_empty() {
+            continue
+        }
+        let row = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        let f = row.split("\t")
+        if f.len() < 2 {
+            continue
+        }
+        let en = unesc_field(f[0])
+        let es = unesc_field(f[1])
+        let key = std.text.ascii_lower_str(en.trim())
+        if !key.is_empty() {
+            m.insert(key, es)
+        }
+    }
+    m
+}
+
+pub fn glossary_lookup(g: Map<str, str>, term: str) -> Option<str> {
+    let key = std.text.ascii_lower_str(term.trim())
+    g.lookup(key)
+}
+
+test "glossary json parser reads nested pairs and dedups" {
+    let j = "{\"skyrim.strings\": {\"123\": [\"Whiterun\", \"Carrera Blanca\"], \"124\": [\"Whiterun\", \"Carrera Blanca\"], \"125\": [\"Dragonborn\", \"Sangre de Drag\\u00f3n\"]}}"
+    let pairs = parse_glossary_json(j)?
+    assert pairs.len() == 2
+    assert pairs[0].0 == "Whiterun" && pairs[0].1 == "Carrera Blanca"
+    assert pairs[1].1 == "Sangre de Dragón"
+}
+
+test "glossary tsv roundtrip and lookup is case and space insensitive" {
+    let pairs: Vec<(str, str)> = [("Whiterun", "Carrera Blanca"), ("Dragonborn", "Sangre de Dragón")]
+    let tsv = pairs_to_tsv(pairs)
+    let g = load_glossary_tsv(tsv)?
+    assert glossary_lookup(g, " whiterun ") == .Some("Carrera Blanca")
+    assert glossary_lookup(g, "Nope") == .None
+}

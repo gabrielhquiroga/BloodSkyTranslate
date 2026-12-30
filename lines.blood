@@ -1,0 +1,179 @@
+// Translation lines: one record per translatable text field of a plugin.
+// TSV on disk: sig, fid (hex), champ, occ, status, source (escaped), target (escaped)
+// and an optional 8th column `sid` (string ID) present only for localized-plugin fields
+// whose text lives in `strings/<stem>_<lang>.*` tables instead of inline.
+namespace blood_sky_translate
+
+/// One translatable text field of a plugin. `sid` is the string ID when the field holds a
+/// 4-byte reference into a localized string table (0 for inline text fields).
+pub struct Line {
+    sig: str,
+    fid: u32,
+    champ: str,
+    occ: u32,
+    status: str,
+    source: str,
+    target: str,
+    sid: u32,
+}
+
+/// Lowercase hex of a u32, at least 8 digits.
+pub fn hex8(v: u32) -> str {
+    let out = ""
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        let sh: u32 = (i * 4).to_u32()
+        let nib: u32 = (v >> sh) & 0xF
+        let c: u32 = if nib < 10 { 48 + nib } else { 55 + nib }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+/// Escape backslash, newline, carriage return and tab for the TSV format.
+pub fn esc_field(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        let u: u32 = ch
+        if u == 92 {
+            out.push("\\\\")
+        } else if u == 10 {
+            out.push("\\n")
+        } else if u == 13 {
+            out.push("\\r")
+        } else if u == 9 {
+            out.push("\\t")
+        } else {
+            std.text.push_scalar(mut out, u)
+        }
+    }
+    out
+}
+
+/// Inverse of esc_field.
+pub fn unesc_field(s: str) -> str {
+    let out = ""
+    let esc = false
+    for ch in s.chars() {
+        let u: u32 = ch
+        if esc {
+            esc = false
+            if u == 110 {
+                out.push("\n")
+            } else if u == 114 {
+                out.push("\r")
+            } else if u == 116 {
+                out.push("\t")
+            } else if u == 92 {
+                out.push("\\")
+            } else {
+                std.text.push_scalar(mut out, u)
+            }
+        } else if u == 92 {
+            esc = true
+        } else {
+            std.text.push_scalar(mut out, u)
+        }
+    }
+    out
+}
+
+pub fn line_to_tsv(l: Line) -> str {
+    let out = "${l.sig}\t${hex8(l.fid)}\t${l.champ}\t${l.occ}\t${l.status}\t"
+    out.push(esc_field(l.source))
+    out.push("\t")
+    out.push(esc_field(l.target))
+    if l.sid != 0 {
+        out.push("\t")
+        out.push(std.text.show(l.sid))
+    }
+    out
+}
+
+pub fn lines_to_tsv(lines: Vec<Line>) -> str {
+    let out = ""
+    for l in lines {
+        out.push(line_to_tsv(l))
+        out.push("\n")
+    }
+    out
+}
+
+pub fn parse_line_tsv(text: str) -> Line fails { std.Malformed, std.Overflow } {
+    let f = text.split("\t")
+    if f.len() != 7 && f.len() != 8 {
+        fail std.Malformed { at: 0 }
+    }
+    let fid64 = std.num.parse_u64_radix(f[1], 16)?
+    let occ64 = std.num.parse_u64(f[3])?
+    let sid: u32 = if f.len() == 8 {
+        std.num.parse_u64(f[7])?.to_u32()
+    } else {
+        0
+    }
+    Line {
+        sig: f[0].trim(),
+        fid: fid64.to_u32(),
+        champ: f[2].trim(),
+        occ: occ64.to_u32(),
+        status: f[4].trim(),
+        source: unesc_field(f[5]),
+        target: unesc_field(f[6]),
+        sid,
+    }
+}
+
+pub fn parse_lines_tsv(text: str) -> Vec<Line> fails { std.Malformed, std.Overflow } {
+    let out: Vec<Line> = []
+    for raw in text.split("\n") {
+        if raw.trim().is_empty() {
+            continue
+        }
+        // keep the trailing empty TSV column: only strip a CR of CRLF files
+        let row = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        out.push(parse_line_tsv(row)?)
+    }
+    out
+}
+
+pub fn line_key(l: Line) -> str {
+    "${l.sig}:${hex8(l.fid)}:${l.champ}:${l.occ}"
+}
+
+test "escape roundtrip preserves newlines, tabs and backslashes" {
+    let s = "line1\nline2\t\\path\r\n"
+    let e = esc_field(s)
+    assert !e.contains("\n")
+    assert !e.contains("\t")
+    assert unesc_field(e) == s
+}
+
+test "tsv line roundtrip" {
+    let l = Line { sig: "BOOK", fid: 0x000E7F34, champ: "DESC", occ: 0, status: "todo", source: "a\tb\nc", target: "", sid: 0 }
+    let t = line_to_tsv(l)
+    assert t.starts_with("BOOK\t000E7F34\tDESC\t0\ttodo\t")
+    let r = parse_line_tsv(t)?
+    assert r.sig == "BOOK" && r.fid == 0x000E7F34 && r.champ == "DESC" && r.occ == 0
+    assert r.status == "todo" && r.source == "a\tb\nc" && r.target.is_empty()
+    assert r.sid == 0
+}
+
+test "tsv line with string id roundtrips through the 8th column" {
+    let l = Line { sig: "QUST", fid: 0x000A1B2C, champ: "FULL", occ: 0, status: "todo", source: "Whiterun guard", target: "", sid: 42 }
+    let t = line_to_tsv(l)
+    assert t.ends_with("\t42")
+    let r = parse_line_tsv(t)?
+    assert r.sid == 42 && r.source == "Whiterun guard"
+    // legacy 7-column rows still parse with sid 0
+    let legacy = parse_line_tsv("FACT\t0004E849\tFULL\t0\ttodo\thello\t")?
+    assert legacy.sid == 0
+}
+
+test "parse many lines skips blank rows" {
+    let t = "INFO\t000683B1\tNAM1\t0\tllm\thello\tworld\n\nFACT\t0004E849\tFULL\t0\tglossary\tFarmAnimalsFaction\tFarmAnimalsFaction\n"
+    let v = parse_lines_tsv(t)?
+    assert v.len() == 2
+    assert v[0].source == "hello" && v[0].target == "world"
+    assert v[1].status == "glossary" && v[1].target == "FarmAnimalsFaction"
+}

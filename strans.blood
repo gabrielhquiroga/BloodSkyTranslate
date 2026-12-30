@@ -1,0 +1,296 @@
+// Localized string-table translation: reads the EN (and optional ES) tables next to a plugin
+// or inside a directory, translates every entry through the same glossary/d1/LLM pipeline
+// as inline text, and writes complete <stem>_<lang> tables. Untranslated or skipped entries
+// fall back to their English source, so the output table is always complete and the game
+// never shows blank strings. The plugin itself is never patched: a localized plugin keeps
+// its 4-byte string IDs and only the tables change.
+namespace blood_sky_translate
+
+pub struct StransOut {
+    stats: TranslateStats,
+    official: u64,
+    written: u64,
+    paths: Vec<str>,
+}
+
+/// Build the working lines for one EN table. Entries with an official ES translation are
+/// pre-filled (`official`, target set); the rest start as `todo`. When `refs_on`, only the
+/// IDs the plugin actually references are translated (the writer still emits every EN id).
+/// Empty EN entries are skipped (they stay empty in the output table).
+pub fn table_rows_to_lines(ext: str, en: Vec<(u32, str)>, es: Map<u32, str>, has_es: bool, refs_on: bool, refs: Set<u32>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for r in en {
+        let id = r.0
+        if refs_on && !refs.contains(id) {
+            continue
+        }
+        if r.1.trim().is_empty() {
+            continue
+        }
+        let status = "todo"
+        let target = ""
+        if has_es {
+            match es.lookup(id) {
+                .Some(t) => {
+                    if !t.trim().is_empty() {
+                        status = "official"
+                        target = t
+                    }
+                }
+                .None => {}
+            }
+        }
+        out.push(Line { sig: "STRINGS", fid: id, champ: ext.clone(), occ: 0, status, source: r.1.clone(), target, sid: id })
+    }
+    out
+}
+
+/// Complete output table entries: every EN id in order. Translated ids use their target;
+/// everything else (keep/skip/code/failed/unreferenced) falls back to the EN source.
+pub fn table_entries_with_translations(en: Vec<(u32, str)>, lines: Vec<Line>) -> Vec<(u32, str)> {
+    let tr = Map.new<u32, str>()
+    for l in lines {
+        if l.sid != 0 && !l.target.is_empty() && l.target != l.source {
+            tr.insert(l.sid, l.target.clone())
+        }
+    }
+    let out: Vec<(u32, str)> = []
+    for r in en {
+        match tr.lookup(r.0) {
+            .Some(t) => out.push((r.0, t)),
+            .None => out.push((r.0, r.1.clone())),
+        }
+    }
+    out
+}
+
+/// Translate one stem's tables (one entry per extension) and write `<stem>_<lang><ext>`
+/// into `outdir`. Returns the pipeline stats and the written paths.
+fn process_stem(stem: str, en_rows: Map<str, Vec<(u32, str)>>, es_rows: Map<str, Vec<(u32, str)>>, refs_on: bool, refs: Set<u32>, outdir: str, lang: str, glossary: Map<str, str>, bridge: str, model: str, limit: u64, no_llm: bool, max_chunk: u64, d1_url: str, d1_min_conf: f64, use_d1: bool, progress: str) -> (TranslateStats, u64, u64, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let stats = TranslateStats { glossary: 0, code: 0, filtered: 0, llm: 0, failed: 0, pending: 0 }
+    let official: u64 = 0
+    let written: u64 = 0
+    let paths: Vec<str> = []
+    try { std.sys.Fs.create_dir(outdir)? } catch { _ => {} }
+    for ext in STRING_EXTS {
+        match en_rows.lookup(ext) {
+            .Some(en) => {
+                let es_map = Map.new<u32, str>()
+                let has_es = false
+                match es_rows.lookup(ext) {
+                    .Some(esr) => {
+                        has_es = true
+                        for e in esr {
+                            match es_map.lookup(e.0) {
+                                .Some(_) => {}
+                                .None => es_map.insert(e.0, e.1.clone()),
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                let lines = table_rows_to_lines(ext, en.clone(), es_map, has_es, refs_on, refs)
+                for l in lines {
+                    if l.status == "official" {
+                        official += 1
+                    }
+                }
+                let st = translate_lines(mut lines, glossary, bridge, model, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, progress)
+                stats.glossary += st.glossary
+                stats.code += st.code
+                stats.filtered += st.filtered
+                stats.llm += st.llm
+                stats.failed += st.failed
+                stats.pending += st.pending
+                let entries = table_entries_with_translations(en, lines)
+                let bytes = write_strings_table(entries, ext)
+                let out_path = join_path(outdir, "${stem}_${lang}${ext}")
+                std.sys.Fs.write(out_path, bytes)?
+                written += 1
+                paths.push(out_path)
+            }
+            .None => {}
+        }
+    }
+    (stats, official, written, paths)
+}
+
+/// Translate the localized string tables of `source`:
+///  - a plugin path (.esp/.esm/.esl): EN/ES tables are discovered next to it (any BSA in the
+///    folder or a loose `strings` folder); only the IDs the plugin references are translated
+///    when the plugin is localized;
+///  - a directory: every `<stem>_english.<ext>` table found (e.g. from strings-extract);
+///    all entries are translated.
+/// Writes `<stem>_<lang>.<ext>` tables into `outdir`. `tsv` optionally receives a review
+/// report (single-table runs only); progress is saved there or to a scratch file.
+pub fn strings_translate(source: str, outdir: str, lang: str, glossary: Map<str, str>, bridge: str, model: str, limit: u64, no_llm: bool, max_chunk: u64, d1_url: str, d1_min_conf: f64, use_d1: bool, tsv: str) -> StransOut needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let stats = TranslateStats { glossary: 0, code: 0, filtered: 0, llm: 0, failed: 0, pending: 0 }
+    let official: u64 = 0
+    let written: u64 = 0
+    let paths: Vec<str> = []
+    let temp = std.sys.Env.var("TEMP") ?? "."
+    let scratch = "${temp}\\skytr_strans_progress.tsv"
+    let lsrc = std.text.ascii_lower_str(source)
+    let is_plugin = lsrc.ends_with(".esp") || lsrc.ends_with(".esm") || lsrc.ends_with(".esl")
+    if is_plugin {
+        let info = discover_companion_tables(source)?
+        let en_rows = Map.new<str, Vec<(u32, str)>>()
+        let es_rows = Map.new<str, Vec<(u32, str)>>()
+        let en_found: u64 = 0
+        for ext in STRING_EXTS {
+                match find_companion_table(info.tables.clone(), "english", ext) {
+                .Some(t) => {
+                    let rows = companion_table_rows(t)?
+                    en_rows.insert(ext.clone(), rows)
+                    en_found += 1
+                }
+                .None => {}
+            }
+            match find_companion_table(info.tables.clone(), lang, ext) {
+                .Some(t) => {
+                    let rows = companion_table_rows(t)?
+                    es_rows.insert(ext.clone(), rows)
+                }
+                .None => {}
+            }
+        }
+        if en_found == 0 {
+            fail std.Malformed { at: 0 }
+        }
+        // string IDs referenced by the plugin (only meaningful for localized plugins)
+        let loc: bool = try { plugin_is_localized(source)? } catch { std.sys.IoError { .. } => false }
+        let recs_opt: Option<Vec<Record>> = try {
+            let pr = parse_plugin(source)?
+            .Some(pr.1)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let refs = Set.new<u32>()
+        let n_ids: u64 = 0
+        if loc {
+            match recs_opt {
+                .Some(recs) => {
+                    for r in recs {
+                        for id in record_string_ids(r) {
+                            refs.insert(id)
+                            n_ids += 1
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        let refs_on = loc && n_ids > 0
+        let progress = if tsv.is_empty() { scratch.clone() } else { tsv.clone() }
+        let (st, off, w, ps) = process_stem(info.stem.clone(), en_rows, es_rows, refs_on, refs, outdir, lang, glossary, bridge, model, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, progress)?
+        stats.glossary += st.glossary
+        stats.code += st.code
+        stats.filtered += st.filtered
+        stats.llm += st.llm
+        stats.failed += st.failed
+        stats.pending += st.pending
+        official += off
+        written += w
+        for p in ps {
+            paths.push(p.clone())
+        }
+    } else {
+        let dir_entries = std.sys.Fs.list(source)?
+        let stems: Vec<str> = []
+        let seen = Set.new<str>()
+        for e in dir_entries {
+            match split_table_name(e.name) {
+                .Some(ti) => {
+                    let stem = ti.0.clone()
+                    if ti.1 == "english" && !seen.contains(stem) {
+                        seen.insert(stem.clone())
+                        stems.push(stem)
+                    }
+                }
+                .None => {}
+            }
+        }
+        if stems.len() == 0 {
+            fail std.Malformed { at: 0 }
+        }
+        let single = stems.len() == 1
+        let progress = if !tsv.is_empty() && single { tsv.clone() } else { scratch.clone() }
+        for stem in stems {
+            let en_rows = Map.new<str, Vec<(u32, str)>>()
+            let es_rows = Map.new<str, Vec<(u32, str)>>()
+            let en_found: u64 = 0
+            for ext in STRING_EXTS {
+                let en_path = join_path(source, "${stem}_english${ext}")
+                match read_if_present(en_path) {
+                    .Some(b) => {
+                        match try_parse_table(b, ext) {
+                            .Some(rows) => {
+                                en_rows.insert(ext.clone(), rows)
+                                en_found += 1
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                let es_path = join_path(source, "${stem}_${lang}${ext}")
+                match read_if_present(es_path) {
+                    .Some(b) => {
+                        match try_parse_table(b, ext) {
+                            .Some(rows) => es_rows.insert(ext.clone(), rows),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if en_found == 0 {
+                continue
+            }
+            let (st, off, w, ps) = process_stem(stem, en_rows, es_rows, false, Set.new<u32>(), outdir, lang, glossary, bridge, model, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, progress)?
+            stats.glossary += st.glossary
+            stats.code += st.code
+            stats.filtered += st.filtered
+            stats.llm += st.llm
+            stats.failed += st.failed
+            stats.pending += st.pending
+            official += off
+            written += w
+            for p in ps {
+                paths.push(p.clone())
+            }
+        }
+    }
+    StransOut { stats, official, written, paths }
+}
+
+test "table_rows_to_lines pre-fills official ES and filters by refs" {
+    let en: Vec<(u32, str)> = [(1, "Whiterun"), (2, "Riften"), (3, ""), (4, "Solitude")]
+    let es = Map.new<u32, str>()
+    es.insert(1, "Carrera Blanca")
+    es.insert(3, "Ignorado")
+    let lines = table_rows_to_lines(".strings", en, es, true, false, Set.new<u32>())
+    assert lines.len() == 3
+    assert lines[0].status == "official" && lines[0].target == "Carrera Blanca" && lines[0].sid == 1
+    assert lines[1].status == "todo" && lines[1].source == "Riften"
+    assert lines[2].status == "todo" && lines[2].source == "Solitude"
+    // refs filter: only referenced ids become lines
+    let refs = Set.new<u32>()
+    refs.insert(2)
+    let lines2 = table_rows_to_lines(".strings", en, es, true, true, refs)
+    assert lines2.len() == 1 && lines2[0].sid == 2 && lines2[0].status == "todo"
+}
+
+test "table_entries_with_translations falls back to EN" {
+    let en: Vec<(u32, str)> = [(1, "Whiterun"), (2, "Riften"), (3, "Keep as is")]
+    let l1 = Line { sig: "STRINGS", fid: 1, champ: ".strings", occ: 0, status: "llm", source: "Whiterun", target: "Carrera Blanca", sid: 1 }
+    let l2 = Line { sig: "STRINGS", fid: 2, champ: ".strings", occ: 0, status: "skip", source: "Riften", target: "", sid: 2 }
+    // id 3 has no line at all (unreferenced)
+    let entries = table_entries_with_translations(en, [l1, l2])
+    assert entries.len() == 3
+    assert entries[0].0 == 1 && entries[0].1 == "Carrera Blanca"
+    assert entries[1].0 == 2 && entries[1].1 == "Riften"
+    assert entries[2].0 == 3 && entries[2].1 == "Keep as is"
+}

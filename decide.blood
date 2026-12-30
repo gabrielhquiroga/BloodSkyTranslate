@@ -1,0 +1,125 @@
+﻿// Pre-translation classifier backed by the Liquid AI d1-2B "system one" decision model
+// (llama.cpp /v1/systemone endpoint). It labels each line so the pipeline can skip
+// identifiers, proper names that stay as-is, gibberish and already-Spanish text.
+namespace blood_sky_translate
+
+pub struct Decision {
+    action: str,
+    kind: str,
+    confidence: f64,
+}
+
+/// Build the JSON request for /v1/systemone with two typed questions:
+/// `action` (translate / keep / identifier / already_spanish / gibberish) and `kind`.
+pub fn d1_request_body(text: str) -> str {
+    let out = "{\"state\":\"A string from a Skyrim Special Edition mod (English Source Text). String: \\\""
+    out.push(json_escape(text))
+    out.push("\\\"\",\"questions\":{\"action\":{\"type\":\"choice\",\"instructions\":\"What should a translator do with this string?\",\"criteria\":{")
+    out.push("\"translate\":\"It is English text for the player and should be translated into Spanish: dialogue, sentences, questions, greetings, interface labels, menus, buttons, messages, item, spell, place or quest names or titles\",")
+    out.push("\"keep\":\"It is a proper name of a person or creature (like Alvor, Farkas, Ysolda) that stays unchanged in Spanish\",")
+    out.push("\"identifier\":\"It is an internal identifier, editor ID, code, file path, variable, material or technical token that must not be translated (like HairLineFemaleNord07, MGEFEnchantmentFire, aaDrinkAle or a texture path)\",")
+    out.push("\"already_spanish\":\"It is text already written in Spanish\",")
+    out.push("\"gibberish\":\"It is just sounds, grunts, punctuation or symbols with no translatable meaning\"}},")
+    out.push("\"kind\":{\"type\":\"choice\",\"instructions\":\"What type of game text is this?\",\"criteria\":{")
+    out.push("\"dialogue\":\"Spoken line, sentence, question, greeting or combat bark\",")
+    out.push("\"interface\":\"Menu label, button, HUD message or system notification\",")
+    out.push("\"name\":\"Name of an item, spell, location, quest, faction, person or creature\",")
+    out.push("\"book\":\"Long book, journal or note text\",")
+    out.push("\"identifier\":\"Internal code, editor ID, file path or technical token\",")
+    out.push("\"none\":\"Already Spanish or gibberish\"}}}}")
+    out
+}
+
+/// Parse the systemone JSON response into a Decision.
+pub fn parse_d1_response(raw: str) -> Option<Decision> {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes)
+    let res = try {
+        let ans = cur.field("answers")?
+        let act = ans.field("action")?
+        let action = act.field("choice")?.as_str()?
+        let conf = act.opt_f64("confidence")? ?? 0.0
+        let kd = ans.field("kind")?
+        let kind = kd.field("choice")?.as_str()?
+        Decision { action, kind, confidence: conf }
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if res.action.is_empty() {
+        .None
+    } else {
+        .Some(res)
+    }
+}
+
+/// Ask the decision model about one short text. None on transport or JSON error.
+pub fn d1_classify(url: str, text: str, timeout_s: u64) -> Option<Decision> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let body = d1_request_body(text)
+    let raw = http_post_json(url, body, timeout_s)
+    match raw {
+        .Some(s) => parse_d1_response(s),
+        .None => .None,
+    }
+}
+
+/// Line status for a string that does not go to the LLM.
+pub fn skip_status(action: str) -> str {
+    if action == "keep" {
+        "keep"
+    } else if action == "identifier" || action == "gibberish" {
+        "skip"
+    } else if action == "already_spanish" {
+        "already_es"
+    } else {
+        ""
+    }
+}
+
+/// Only confident non-translate decisions skip the LLM; anything else goes to it.
+pub fn decision_skips(action: str, confidence: f64, min_conf: f64) -> bool {
+    action != "translate" && confidence >= min_conf && !skip_status(action).is_empty()
+}
+
+test "d1 request body is valid JSON with both questions" {
+    let b = d1_request_body("Hello \"world\"\nline2")
+    assert b.contains("Hello \\\"world\\\"\\nline2")
+    assert b.ends_with("}}}}")
+    // parse it back to prove it is structurally valid JSON
+    let cur = std.json.Cursor.new(std.bytes.of_str(b))
+    let st = cur.field("state")?.as_str()?
+    assert st.contains("Hello \"world\"\nline2")
+    let q = cur.field("questions")?
+    let act = q.field("action")?
+    let crit = act.field("criteria")?
+    assert crit.field("translate")?.as_str()?.starts_with("It is English text")
+    assert crit.field("identifier")?.as_str()?.starts_with("It is an internal identifier")
+    // kind must be a sibling of action, not nested inside it
+    let kd = q.field("kind")?
+    let kcrit = kd.field("criteria")?
+    assert kcrit.field("dialogue")?.as_str()?.starts_with("Spoken line")
+}
+
+test "parse d1 response and skip mapping" {
+    let raw = "{\"answers\":{\"action\":{\"choice\":\"identifier\",\"confidence\":0.93,\"probabilities\":{\"identifier\":0.93,\"translate\":0.07}},\"kind\":{\"choice\":\"identifier\",\"confidence\":0.8}}}"
+    match parse_d1_response(raw) {
+        .Some(dec) => {
+            assert dec.action == "identifier" && dec.kind == "identifier" && dec.confidence > 0.9
+            assert decision_skips(dec.action, dec.confidence, 0.55)
+        }
+        .None => assert false
+    }
+    assert skip_status("keep") == "keep"
+    assert skip_status("gibberish") == "skip"
+    assert skip_status("already_spanish") == "already_es"
+    assert !decision_skips("translate", 0.99, 0.55)
+    assert !decision_skips("keep", 0.40, 0.55)
+    let bad1 = parse_d1_response("not json")
+    assert match bad1 { .None => true, .Some(_) => false }
+}
+
+test "parse d1 response rejects missing answers" {
+    let bad2 = parse_d1_response("{}")
+    assert match bad2 { .None => true, .Some(_) => false }
+    let bad3 = parse_d1_response("{\"answers\":{}}")
+    assert match bad3 { .None => true, .Some(_) => false }
+}

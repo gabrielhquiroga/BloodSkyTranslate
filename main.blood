@@ -1,0 +1,807 @@
+﻿// skytr: CLI for translating Skyrim SE plugins (extract / glossary / translate / patch / verify).
+namespace blood_sky_translate
+
+fn out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch { _ => () }
+}
+
+fn err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+const VALUE_FLAGS: [str; 21] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv"]
+
+fn has_flag(args: Vec<str>, name: str) -> bool {
+    for a in args {
+        if a == name {
+            return true
+        }
+    }
+    false
+}
+
+fn arg_val(args: Vec<str>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn flag_is_value(a: str) -> bool {
+    for f in VALUE_FLAGS {
+        if a == f {
+            return true
+        }
+    }
+    false
+}
+
+/// Positional arguments: skip flags and the value that follows a value flag.
+fn positionals(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("-") {
+            if flag_is_value(a) {
+                i += 1
+            }
+        } else {
+            out.push(a.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn usage() needs { std.sys.Stdio } {
+    out("skytr - Skyrim SE plugin translation tool (Blood)\n\n")
+    out("Commands:\n")
+    out("  extract <plugin.esp> [-o lines.tsv]           extract translatable text fields\n")
+    out("  stats <lines.tsv>                             count lines by status\n")
+    out("  patch --original <orig.esp> --lines <l.tsv> --output <out.esp> [--fix-punct]\n")
+    out("                                               write translated text into a copy of the plugin\n")
+    out("  verify --original <a.esp> --translated <b.esp> [--show N]\n")
+    out("                                               structural comparison of two plugins\n")
+    out("  glossary-build <skyrim-glossary.json> -o <glossary.tsv>\n")
+    out("  glossary-build --game <Skyrim dir|Data dir|Interface.bsa> -o <glossary.tsv>\n")
+    out("  glossary-build --strings-dir <extracted strings dir> -o <glossary.tsv>\n")
+    out("  glossary-build --plugin <plugin.esp> -o <glossary.tsv>   official strings from BSAs/strings next to the plugin\n")
+    out("  glossary-build --bsa-dir <dir> -o <glossary.tsv>         scan every BSA in a directory (e.g. Creation Club)\n")
+    out("                                               build the official EN->ES glossary; sources can be combined\n")
+    out("  strings-extract --game <Skyrim dir|Interface.bsa> --out <dir> [--all]\n")
+    out("                                               extract official .strings/.dlstrings/.ilstrings tables (english+spanish, or --all)\n")
+    out("  strings-find <plugin.esp>                    report localized flag and string tables/BSAs next to a plugin\n")
+    out("  strings-translate <plugin.esp|dir> --out <dir> [--lang spanish] [--glossary g.tsv] [--tsv progress.tsv]\n")
+    out("            [--bridge URL] [--model NAME] [--limit N] [--no-llm] [--max-chunk N] [--d1 URL] [--d1-min-conf 0.55] [--no-d1]\n")
+    out("                                               translate a plugin's localized string tables (EN + official ES) into <stem>_<lang> tables\n")
+    out("  bsa-extract <archive.bsa> <folder/file> --out <path>\n")
+    out("                                               extract one file from a BSA (LZ4-compressed archives supported)\n")
+    out("  glossary <glossary.tsv> <term> [--limit N]    look up an official game term\n")
+    out("  translate --lines <l.tsv> [-o out.tsv] [--glossary glossary.tsv] [--bridge URL]\n")
+    out("            [--model NAME] [--limit N] [--no-llm] [--max-chunk N]\n")
+    out("            [--d1 URL] [--d1-min-conf 0.55] [--no-d1]\n")
+    out("                                               AI pipeline: official glossary -> d1 filter -> LLM via Ollama/Basalt bridge\n")
+}
+
+fn cmd_extract(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let pos = positionals(args)
+    if pos.len() < 1 {
+        err("extract: missing plugin path\n")
+        return 1
+    }
+    let lines = try {
+        extract_lines(pos[0])?
+    } catch {
+        std.sys.IoError { .. } => {
+            err("extract: I/O error reading ${pos[0]}\n")
+            return 1
+        },
+        std.Malformed { at } => {
+            err("extract: malformed plugin at byte ${at}\n")
+            return 1
+        },
+        std.Overflow { .. } => {
+            err("extract: overflow\n")
+            return 1
+        },
+    }
+    let text = lines_to_tsv(lines)
+    match arg_val(args, "-o") {
+        .Some(p) => {
+            try { std.sys.Fs.write(p, std.bytes.of_str(text))? } catch { _ => { err("extract: could not write $p\n"); return 1 } }
+            out("extracted ${lines.len()} text fields -> $p\n")
+        }
+        .None => out(text),
+    }
+    0
+}
+
+fn cmd_stats(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let pos = positionals(args)
+    if pos.len() < 1 {
+        err("stats: missing lines.tsv\n")
+        return 1
+    }
+    let text = try { std.sys.Fs.read_text(pos[0])? } catch { _ => { err("stats: cannot read ${pos[0]}\n"); return 1 } }
+    let lines = try { parse_lines_tsv(text)? } catch { _ => { err("stats: bad lines file\n"); return 1 } }
+    let counts = Map.new<str, u64>()
+    let empty_target: u64 = 0
+    for l in lines {
+        let c = counts.lookup(l.status) ?? 0
+        counts.insert(l.status.clone(), c + 1)
+        if l.target.is_empty() {
+            empty_target += 1
+        }
+    }
+    out("lines: ${lines.len()}  without target: $empty_target\n")
+    for k in counts.keys_view() {
+        let v = counts.lookup(k) ?? 0
+        out("  $k: $v\n")
+    }
+    0
+}
+
+fn cmd_patch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let orig = arg_val(args, "--original") ?? ""
+    let lpath = arg_val(args, "--lines") ?? ""
+    let outp = arg_val(args, "--output") ?? ""
+    if orig.is_empty() || outp.is_empty() || lpath.is_empty() {
+        err("patch: need --original, --lines and --output\n")
+        return 1
+    }
+    let text = try { std.sys.Fs.read_text(lpath)? } catch { _ => { err("patch: cannot read $lpath\n"); return 1 } }
+    let lines = try { parse_lines_tsv(text)? } catch { _ => { err("patch: bad lines file\n"); return 1 } }
+    let changes = changes_from_lines(lines)
+    let fix = has_flag(args, "--fix-punct")
+    let st = try {
+        patch_plugin(orig, outp, changes, fix)?
+    } catch {
+        _ => {
+            err("patch: failed\n")
+            return 1
+        }
+    }
+    out("records changed: ${st.rec_changed} | fields changed: ${st.fields_changed}\n")
+    out("bytes: ${st.bytes_orig} -> ${st.bytes_out}\n")
+    0
+}
+
+fn cmd_verify(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let a = arg_val(args, "--original") ?? ""
+    let b = arg_val(args, "--translated") ?? ""
+    if a.is_empty() || b.is_empty() {
+        err("verify: need --original and --translated\n")
+        return 1
+    }
+    let show: u64 = std.num.parse_u64(arg_val(args, "--show") ?? "8") ?? 8
+    let res = try {
+        verify_plugin(a, b, show)?
+    } catch {
+        _ => {
+            err("verify: failed to parse plugins\n")
+            return 1
+        }
+    }
+    out(res.1)
+    if res.0 { 0 } else { 1 }
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        let _ = st
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn try_bsa_glossary(path: str) -> Option<Vec<(str, str)>> needs { std.sys.Fs } {
+    try {
+        .Some(build_glossary_from_bsa(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+fn try_bsa_dir_glossary(dir: str) -> Option<Vec<(str, str)>> needs { std.sys.Fs } {
+    try {
+        let v = build_glossary_from_bsa_dir(dir)?
+        if v.is_empty() {
+            .None
+        } else {
+            .Some(v)
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Locate Skyrim - Interface.bsa from --bsa <file> or --game <Skyrim dir|Data dir|file>.
+fn locate_bsa(args: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    match arg_val(args, "--bsa") {
+        .Some(p) => {
+            if file_exists(p) {
+                return .Some(p)
+            }
+            return .None
+        }
+        .None => {}
+    }
+    match arg_val(args, "--game") {
+        .Some(g) => {
+            let c1 = "${g}\\Skyrim - Interface.bsa"
+            let c2 = "${g}\\Data\\Skyrim - Interface.bsa"
+            let candidates = [c1, c2, g.clone()]
+            for c in candidates {
+                if file_exists(c) {
+                    return .Some(c.clone())
+                }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+fn append_pairs(mut acc: Vec<(str, str)>, mut seen: Set<str>, src: Vec<(str, str)>) {
+    for p in src {
+        let key = std.text.ascii_lower_str(p.0.trim())
+        if key.is_empty() || seen.contains(key) {
+            continue
+        }
+        seen.insert(key)
+        acc.push((p.0.clone(), p.1.clone()))
+    }
+}
+
+fn cmd_glossary_build(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let pos = positionals(args)
+    let pairs: Vec<(str, str)> = []
+    let seen = Set.new<str>()
+    let any_source = false
+    match arg_val(args, "--bsa") {
+        .Some(p) => {
+            match try_bsa_glossary(p) {
+                .Some(v) => {
+                    append_pairs(mut pairs, mut seen, v)
+                    any_source = true
+                }
+                .None => {
+                    err("glossary-build: cannot read BSA at ${p}\n")
+                    return 1
+                }
+            }
+        }
+        .None => {}
+    }
+    match arg_val(args, "--game") {
+        .Some(g) => {
+            // Prefer scanning every BSA that can carry strings: Data\*.bsa includes
+            // Skyrim - Interface.bsa, _ResourcePack.bsa and the CC BSAs shipped in Data.
+            let found = false
+            match try_bsa_dir_glossary("${g}\\Data") {
+                .Some(v) => {
+                    append_pairs(mut pairs, mut seen, v)
+                    found = true
+                }
+                .None => {}
+            }
+            if !found {
+                match try_bsa_dir_glossary(g) {
+                    .Some(v) => {
+                        append_pairs(mut pairs, mut seen, v)
+                        found = true
+                    }
+                    .None => {}
+                }
+            }
+            if !found {
+                let c1 = "${g}\\Skyrim - Interface.bsa"
+                let c2 = "${g}\\Data\\Skyrim - Interface.bsa"
+                let candidates = [c1, c2, g.clone()]
+                for c in candidates {
+                    match try_bsa_glossary(c) {
+                        .Some(v) => {
+                            append_pairs(mut pairs, mut seen, v)
+                            found = true
+                            break
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            if !found {
+                err("glossary-build: Skyrim - Interface.bsa not found under ${g}\n")
+                return 1
+            }
+            any_source = true
+        }
+        .None => {}
+    }
+    match arg_val(args, "--strings-dir") {
+        .Some(d) => {
+            let r: Vec<(str, str)> = try {
+                build_glossary_from_dir(d)?
+            } catch {
+                std.Malformed { .. } => {
+                    err("glossary-build: malformed strings table\n")
+                    return 1
+                },
+                std.Overflow { .. } => {
+                    err("glossary-build: table overflow\n")
+                    return 1
+                },
+            }
+            append_pairs(mut pairs, mut seen, r)
+            any_source = true
+        }
+        .None => {}
+    }
+    match arg_val(args, "--plugin") {
+        .Some(p) => {
+            let r: (Vec<(str, str)>, CompanionInfo) = try {
+                official_pairs_from_companion(p)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    err("glossary-build: cannot read plugin/companion files at ${p}\n")
+                    return 1
+                },
+                std.Malformed { .. } => {
+                    err("glossary-build: malformed companion strings table\n")
+                    return 1
+                },
+                std.Overflow { .. } => {
+                    err("glossary-build: companion table overflow\n")
+                    return 1
+                },
+            }
+            append_pairs(mut pairs, mut seen, r.0)
+            any_source = true
+        }
+        .None => {}
+    }
+    match arg_val(args, "--bsa-dir") {
+        .Some(d) => {
+            let r: Vec<(str, str)> = try {
+                build_glossary_from_bsa_dir(d)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    err("glossary-build: cannot list directory ${d}\n")
+                    return 1
+                },
+            }
+            append_pairs(mut pairs, mut seen, r)
+            any_source = true
+        }
+        .None => {}
+    }
+    if !any_source {
+        if pos.len() < 1 {
+            err("glossary-build: need a glossary JSON path, --game, --bsa, --strings-dir, --plugin or --bsa-dir\n")
+            return 1
+        }
+        let text = try { std.sys.Fs.read_text(pos[0])? } catch { _ => { err("glossary-build: cannot read ${pos[0]}\n"); return 1 } }
+        let r: Vec<(str, str)> = try {
+            parse_glossary_json(text)?
+        } catch {
+            _ => {
+                err("glossary-build: invalid glossary JSON\n")
+                return 1
+            }
+        }
+        append_pairs(mut pairs, mut seen, r)
+    }
+    let tsv = pairs_to_tsv(pairs)
+    let outp = arg_val(args, "-o") ?? (arg_val(args, "--output") ?? "")
+    if outp.is_empty() {
+        out(tsv)
+    } else {
+        try { std.sys.Fs.write(outp, std.bytes.of_str(tsv))? } catch { _ => { err("glossary-build: cannot write ${outp}\n"); return 1 } }
+        out("glossary entries: ${pairs.len()} -> ${outp}\n")
+    }
+    0
+}
+
+fn cmd_strings_find(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let pos = positionals(args)
+    if pos.len() < 1 {
+        err("strings-find: missing plugin path\n")
+        return 1
+    }
+    let plugin = pos[0]
+    let loc = try {
+        plugin_is_localized(plugin)?
+    } catch {
+        std.sys.IoError { .. } => {
+            err("strings-find: cannot read ${plugin}\n")
+            return 1
+        }
+    }
+    let res: (Vec<(str, str)>, CompanionInfo) = try {
+        official_pairs_from_companion(plugin)?
+    } catch {
+        std.sys.IoError { .. } => {
+            err("strings-find: I/O error reading companion files\n")
+            return 1
+        },
+        std.Malformed { .. } => {
+            err("strings-find: malformed companion strings table\n")
+            return 1
+        },
+        std.Overflow { .. } => {
+            err("strings-find: companion table overflow\n")
+            return 1
+        },
+    }
+    let pairs = res.0
+    let info = res.1
+    let loc_text = if loc { "yes" } else { "no" }
+    out("plugin: ${plugin}\n")
+    out("localized flag: ${loc_text}\n")
+    out("folder: ${info.folder}\n")
+    out("stem: ${info.stem}\n")
+    out("BSAs scanned: ${info.bsas_scanned} (skipped: ${info.bsas_skipped})\n")
+    out("tables found: ${info.tables.len()}\n")
+    for t in info.tables {
+        out("  ${t.source}\t${t.lang}\t${t.ext}\t${t.path}\n")
+    }
+    out("official EN->ES pairs: ${pairs.len()}\n")
+    0
+}
+
+fn cmd_bsa_extract(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let pos = positionals(args)
+    if pos.len() < 2 {
+        err("bsa-extract: need <archive.bsa> <folder/file> --out <path>\n")
+        return 1
+    }
+    let archive = pos[0]
+    let spec = pos[1]
+    let sep: Option<u64> = .None
+    let i: u64 = 0
+    while i < spec.len() {
+        let b = spec.byte(i)
+        if b == 92 || b == 47 {
+            sep = .Some(i)
+        }
+        i += 1
+    }
+    let folder = match sep { .Some(k) => spec[0..k].clone(), .None => "" }
+    let fname = match sep { .Some(k) => spec[k + 1..spec.len()].clone(), .None => spec.clone() }
+    let lf = std.text.ascii_lower_str(folder)
+    let ln = std.text.ascii_lower_str(fname)
+    let files = try {
+        bsa_directory_from_file(archive)?
+    } catch {
+        std.sys.IoError { .. } => {
+            err("bsa-extract: cannot read archive ${archive}\n")
+            return 1
+        },
+        std.Malformed { at } => {
+            err("bsa-extract: malformed BSA at byte ${at}\n")
+            return 1
+        },
+        std.Overflow { .. } => {
+            err("bsa-extract: BSA overflow\n")
+            return 1
+        },
+    }
+    let target: Option<BsaFile> = .None
+    for f in files {
+        if std.text.ascii_lower_str(f.folder) == lf && std.text.ascii_lower_str(f.name) == ln {
+            target = .Some(BsaFile { folder: f.folder.clone(), name: f.name.clone(), size: f.size, offset: f.offset, compressed: f.compressed })
+            break
+        }
+    }
+    match target {
+        .Some(f) => {
+            let bytes = try {
+                bsa_entry_from_file(archive, f)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    err("bsa-extract: I/O error reading entry data\n")
+                    return 1
+                },
+                std.Malformed { .. } => {
+                    err("bsa-extract: corrupt compressed entry\n")
+                    return 1
+                },
+                std.Overflow { .. } => {
+                    err("bsa-extract: entry too large\n")
+                    return 1
+                },
+            }
+            let outp = arg_val(args, "--out") ?? (arg_val(args, "-o") ?? "")
+            if outp.is_empty() {
+                err("bsa-extract: need --out <path>\n")
+                return 1
+            }
+            let blen = bytes.len()
+            try { std.sys.Fs.write(outp, bytes)? } catch { std.sys.IoError { .. } => { err("bsa-extract: cannot write ${outp}\n"); return 1 } }
+            out("extracted ${f.name} (${blen} bytes) -> ${outp}\n")
+            0
+        }
+        .None => {
+            err("bsa-extract: file not found in archive: ${spec}\n")
+            1
+        }
+    }
+}
+
+fn cmd_strings_extract(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let outdir = arg_val(args, "--out") ?? (arg_val(args, "-o") ?? "")
+    if outdir.is_empty() {
+        err("strings-extract: need --out <dir>\n")
+        return 1
+    }
+    let bsa = match locate_bsa(args) {
+        .Some(p) => p,
+        .None => {
+            err("strings-extract: give --game <Skyrim dir> or --bsa <Interface.bsa>\n")
+            return 1
+        }
+    }
+    let data = try {
+        std.sys.Fs.read(bsa)?
+    } catch {
+        std.sys.IoError { .. } => {
+            err("strings-extract: cannot read ${bsa}\n")
+            return 1
+        }
+    }
+    let files = try {
+        bsa_files(data)?
+    } catch {
+        std.Malformed { at } => {
+            err("strings-extract: unsupported or corrupt BSA (byte ${at})\n")
+            return 1
+        },
+        std.Overflow { .. } => {
+            err("strings-extract: BSA too large\n")
+            return 1
+        },
+    }
+    if !file_exists(outdir) {
+        try { std.sys.Fs.create_dir(outdir)? } catch { _ => { err("strings-extract: cannot create ${outdir}\n"); return 1 } }
+    }
+    let all = has_flag(args, "--all")
+    let written: u64 = 0
+    let total = data.len()
+    for f in files {
+        if std.text.ascii_lower_str(f.folder) == "strings" {
+            let nm = f.name.clone()
+            let lname = std.text.ascii_lower_str(nm)
+            let pick = all || lname.contains("_english.") || lname.contains("_spanish.")
+            if pick {
+                let entry = BsaFile { folder: f.folder.clone(), name: nm.clone(), size: f.size, offset: f.offset, compressed: f.compressed }
+                let bytes = try {
+                    bsa_file_bytes(data, entry)?
+                } catch {
+                    std.Malformed { .. } => {
+                        err("strings-extract: corrupt compressed entry ${nm}\n")
+                        return 1
+                    },
+                    std.Overflow { .. } => {
+                        err("strings-extract: entry too large ${nm}\n")
+                        return 1
+                    },
+                }
+                let path = "${outdir}\\${nm}"
+                try {
+                    std.sys.Fs.write(path, bytes)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        err("strings-extract: cannot write ${path}\n")
+                        return 1
+                    }
+                }
+                written += 1
+            }
+        }
+    }
+    out("extracted ${written} string tables -> ${outdir}\n")
+    0
+}
+
+fn cmd_glossary(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let pos = positionals(args)
+    if pos.len() < 2 {
+        err("glossary: need <glossary.tsv> <term>\n")
+        return 1
+    }
+    let text = try { std.sys.Fs.read_text(pos[0])? } catch { _ => { err("glossary: cannot read ${pos[0]}\n"); return 1 } }
+    let g = try { load_glossary_tsv(text)? } catch { _ => { err("glossary: bad glossary file\n"); return 1 } }
+    let term = pos[1]
+    let key = std.text.ascii_lower_str(term.trim())
+    let limit: u64 = std.num.parse_u64(arg_val(args, "--limit") ?? "20") ?? 20
+    let shown: u64 = 0
+    if !key.is_empty() {
+        for k in g.keys_view() {
+            if shown >= limit {
+                break
+            }
+            if k.contains(key) {
+                let v = g.lookup(k) ?? ""
+                out("$k\t$v\n")
+                shown += 1
+            }
+        }
+    }
+    match glossary_lookup(g, term) {
+        .Some(es) => out("exact: $term -> $es\n"),
+        .None => out("exact: no match for $term\n"),
+    }
+    0
+}
+
+fn cmd_translate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let lpath = arg_val(args, "--lines") ?? ""
+    if lpath.is_empty() {
+        let pos = positionals(args)
+        if pos.len() >= 1 {
+            let chosen = pos[0]
+            return translate_with(args, chosen)
+        }
+        err("translate: need --lines <lines.tsv>\n")
+        return 1
+    }
+    translate_with(args, lpath)
+}
+
+fn translate_with(args: Vec<str>, lpath: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let text = try { std.sys.Fs.read_text(lpath)? } catch { _ => { err("translate: cannot read $lpath\n"); return 1 } }
+    let lines = try { parse_lines_tsv(text)? } catch { _ => { err("translate: bad lines file\n"); return 1 } }
+    let gpath = arg_val(args, "--glossary") ?? ""
+    let glossary = if gpath.is_empty() {
+        Map.new<str, str>()
+    } else {
+        let gt = try { std.sys.Fs.read_text(gpath)? } catch { _ => { err("translate: cannot read glossary $gpath\n"); return 1 } }
+        try { load_glossary_tsv(gt)? } catch { _ => { err("translate: bad glossary file\n"); return 1 } }
+    }
+    let outp = arg_val(args, "-o") ?? (arg_val(args, "--output") ?? lpath)
+    let bridge = arg_val(args, "--bridge") ?? "http://127.0.0.1:11435/api/chat"
+    let model = arg_val(args, "--model") ?? "qwen4-basalt"
+    let limit: u64 = std.num.parse_u64(arg_val(args, "--limit") ?? "0") ?? 0
+    let max_chunk: u64 = std.num.parse_u64(arg_val(args, "--max-chunk") ?? "1500") ?? 1500
+    let no_llm = has_flag(args, "--no-llm")
+    let d1_url = arg_val(args, "--d1") ?? "http://127.0.0.1:8084/v1/systemone"
+    let d1_min_conf: f64 = std.num.parse_f64(arg_val(args, "--d1-min-conf") ?? "0.55") ?? 0.55
+    let use_d1 = !has_flag(args, "--no-d1")
+    let stats = translate_lines(mut lines, glossary, bridge, model, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, outp)
+    out("glossary=${stats.glossary} code=${stats.code} filtered=${stats.filtered} llm=${stats.llm} failed=${stats.failed} pending=${stats.pending}\n")
+    0
+}
+
+fn cmd_strings_translate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pos = positionals(args)
+    if pos.len() < 1 {
+        err("strings-translate: need a plugin path (.esp/.esm/.esl) or a directory with extracted tables\n")
+        return 1
+    }
+    let src = pos[0]
+    let outp = arg_val(args, "--out") ?? (arg_val(args, "-o") ?? "")
+    if outp.is_empty() {
+        err("strings-translate: need --out <dir>\n")
+        return 1
+    }
+    let gpath = arg_val(args, "--glossary") ?? ""
+    let glossary = if gpath.is_empty() {
+        Map.new<str, str>()
+    } else {
+        let gt = try { std.sys.Fs.read_text(gpath)? } catch { _ => { err("strings-translate: cannot read glossary $gpath\n"); return 1 } }
+        try { load_glossary_tsv(gt)? } catch { _ => { err("strings-translate: bad glossary file\n"); return 1 } }
+    }
+    let lang = std.text.ascii_lower_str(arg_val(args, "--lang") ?? "spanish")
+    let bridge = arg_val(args, "--bridge") ?? "http://127.0.0.1:11435/api/chat"
+    let model = arg_val(args, "--model") ?? "qwen4-basalt"
+    let limit: u64 = std.num.parse_u64(arg_val(args, "--limit") ?? "0") ?? 0
+    let max_chunk: u64 = std.num.parse_u64(arg_val(args, "--max-chunk") ?? "1500") ?? 1500
+    let no_llm = has_flag(args, "--no-llm")
+    let d1_url = arg_val(args, "--d1") ?? "http://127.0.0.1:8084/v1/systemone"
+    let d1_min_conf: f64 = std.num.parse_f64(arg_val(args, "--d1-min-conf") ?? "0.55") ?? 0.55
+    let use_d1 = !has_flag(args, "--no-d1")
+    let tsv = arg_val(args, "--tsv") ?? ""
+    let r: StransOut = try {
+        strings_translate(src, outp, lang, glossary, bridge, model, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, tsv)?
+    } catch {
+        std.sys.IoError { .. } => {
+            err("strings-translate: I/O error reading the source string tables\n")
+            return 1
+        },
+        std.Malformed { .. } => {
+            err("strings-translate: no English string tables found (expected <stem>_english.<ext> next to the plugin, or in the directory)\n")
+            return 1
+        },
+        std.Overflow { .. } => {
+            err("strings-translate: string table overflow\n")
+            return 1
+        },
+    }
+    let st = r.stats
+    out("official=${r.official} glossary=${st.glossary} code=${st.code} filtered=${st.filtered} llm=${st.llm} failed=${st.failed} pending=${st.pending}\n")
+    out("tables written: ${r.written}\n")
+    for p in r.paths {
+        out("  $p\n")
+    }
+    0
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if args.len() == 0 {
+        usage()
+        return 1
+    }
+    let cmd = args[0]
+    if cmd == "bridge-test" {
+        let pos = positionals(args)
+        let txt = if pos.len() >= 1 { pos[0].clone() } else { "Sorcerer" }
+        let url = arg_val(args, "--bridge") ?? "http://127.0.0.1:11435/api/chat"
+        let mdl = arg_val(args, "--model") ?? "qwen4-basalt"
+        out("${bridge_debug(url, mdl, txt, 120)}
+")
+        0
+    } else if cmd == "d1-test" {
+        let pos = positionals(args)
+        let txt = if pos.len() >= 1 { pos[0].clone() } else { "HairLineFemaleNord07" }
+        let url = arg_val(args, "--d1") ?? "http://127.0.0.1:8084/v1/systemone"
+        let body = d1_request_body(txt)
+        let raw = http_post_json(url, body, 30)
+        match raw {
+            .Some(r) => {
+                match parse_d1_response(r) {
+                    .Some(d) => out("action=${d.action} kind=${d.kind} conf=${std.text.show(d.confidence)}\n"),
+                    .None => out("parse: none; raw: ${r}\n"),
+                }
+            }
+            .None => out("http: none\n"),
+        }
+        0
+    } else if cmd == "extract" {
+        cmd_extract(args)
+    } else if cmd == "stats" {
+        cmd_stats(args)
+    } else if cmd == "patch" {
+        cmd_patch(args)
+    } else if cmd == "verify" {
+        cmd_verify(args)
+    } else if cmd == "glossary-build" {
+        cmd_glossary_build(args)
+    } else if cmd == "strings-extract" {
+        cmd_strings_extract(args)
+    } else if cmd == "strings-find" {
+        cmd_strings_find(args)
+    } else if cmd == "strings-translate" {
+        cmd_strings_translate(args)
+    } else if cmd == "bsa-extract" {
+        cmd_bsa_extract(args)
+    } else if cmd == "glossary" {
+        cmd_glossary(args)
+    } else if cmd == "translate" {
+        cmd_translate(args)
+    } else if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        usage()
+        0
+    } else {
+        err("unknown command: $cmd\n")
+        usage()
+        1
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let args = std.os.args()
+    run(args)
+}
+
+test "positionals skip flags and their values" {
+    let p = positionals(["verify", "--original", "a.esp", "--translated", "b.esp", "--show", "4", "extra"])
+    assert p.len() == 1 && p[0] == "extra"
+}

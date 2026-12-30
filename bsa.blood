@@ -1,0 +1,335 @@
+﻿// Bethesda BSA v105 (Skyrim Special Edition) archive reader.
+// Supports uncompressed and LZ4-compressed archives. The game's official localization
+// tables live in Data\Skyrim - Interface.bsa (and ResourcePack/CC BSAs) under strings/.
+namespace blood_sky_translate
+
+pub struct BsaFile {
+    folder: str,
+    name: str,
+    size: u64,
+    offset: u64,
+    compressed: bool,
+}
+
+fn u64_at(d: [u8], off: u64) -> u64 {
+    let lo: u64 = u32_at(d, off).to_u64()
+    let hi: u64 = u32_at(d, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+/// Parse the directory of a BSA v105 archive from its leading bytes. Only the header,
+/// folder table, folder blocks and file-name block are read; file data is never touched,
+/// so callers may pass just the archive prefix that covers the directory.
+/// v105 layout: 36-byte header; folder table (24 bytes each: hash u64, count u32,
+/// padding u32, block offset u64); per folder a length-prefixed name (length includes
+/// the NUL) followed by count 16-byte file records (hash u64, size u32, offset u32);
+/// then the NUL-terminated file names in order.
+pub fn bsa_files(data: [u8]) -> Vec<BsaFile> fails { std.Malformed, std.Overflow } {
+    let n = data.len()
+    if n < 36 {
+        fail std.Malformed { at: 0 }
+    }
+    let sig = ascii4(data, 0)?
+    if sig != "BSA\u{0}" {
+        fail std.Malformed { at: 0 }
+    }
+    let version = u32_at(data, 4)
+    if version != 105 {
+        fail std.Malformed { at: 4 }
+    }
+    let archive_flags = u32_at(data, 12)
+    if (archive_flags & 0x1) == 0 {
+        fail std.Malformed { at: 12 }
+    }
+    let compressed = (archive_flags & 0x4) != 0
+    let folder_count = u32_at(data, 16).to_u64()
+    let file_count = u32_at(data, 20).to_u64()
+    let header_off = u32_at(data, 8).to_u64()
+    let mut_pos: u64 = header_off
+    let mut_pos2: u64 = header_off + folder_count * 24
+    if mut_pos2 > n {
+        fail std.Malformed { at: 16 }
+    }
+    let counts: Vec<u64> = []
+    let i: u64 = 0
+    while i < folder_count {
+        let cnt = u32_at(data, mut_pos + 8).to_u64()
+        counts.push(cnt)
+        mut_pos += 24
+        i += 1
+    }
+    let out: Vec<BsaFile> = []
+    let pos = mut_pos2
+    i = 0
+    while i < folder_count {
+        if pos >= n {
+            fail std.Malformed { at: pos }
+        }
+        let nlen = data[pos].to_u64()
+        if nlen == 0 || pos + 1 + nlen > n {
+            fail std.Malformed { at: pos }
+        }
+        // folder name length includes the trailing NUL
+        let folder = std.text.from_utf8_lossy(data[pos + 1..pos + nlen])
+        pos += 1 + nlen
+        let cnt = counts[i]
+        let j: u64 = 0
+        while j < cnt {
+            if pos + 16 > n {
+                fail std.Malformed { at: pos }
+            }
+            let size = u32_at(data, pos + 8).to_u64()
+            let offset = u32_at(data, pos + 12).to_u64()
+            out.push(BsaFile { folder: folder.clone(), name: "", size, offset, compressed })
+            pos += 16
+            j += 1
+        }
+        i += 1
+    }
+    if out.len() != file_count {
+        fail std.Malformed { at: pos }
+    }
+    // file names block: NUL-terminated strings in record order
+    let k: u64 = 0
+    while k < file_count {
+        if pos >= n {
+            fail std.Malformed { at: pos }
+        }
+        let start = pos
+        while pos < n && data[pos] != 0 {
+            pos += 1
+        }
+        if pos >= n {
+            fail std.Malformed { at: start }
+        }
+        let nm = std.text.from_utf8_lossy(data[start..pos])
+        out[k].name = nm
+        pos += 1
+        k += 1
+    }
+    out
+}
+
+/// Upper bound in bytes for the directory region of a BSA whose first 36 bytes are `header`.
+pub fn bsa_directory_bound(header: [u8]) -> u64 {
+    if header.len() < 36 {
+        return header.len()
+    }
+    let folder_count = u32_at(header, 16).to_u64()
+    let file_count = u32_at(header, 20).to_u64()
+    let total_folder_names = u32_at(header, 24).to_u64()
+    let total_file_names = u32_at(header, 28).to_u64()
+    36 + folder_count * 24 + folder_count + total_folder_names + file_count * 16 + total_file_names + 64
+}
+
+pub fn bsa_find(files: Vec<BsaFile>, folder: str, name: str) -> Option<BsaFile> {
+    let f = std.text.ascii_lower_str(folder)
+    let nm = std.text.ascii_lower_str(name)
+    for e in files {
+        if std.text.ascii_lower_str(e.folder) == f && std.text.ascii_lower_str(e.name) == nm {
+            return .Some(BsaFile { folder: e.folder.clone(), name: e.name.clone(), size: e.size, offset: e.offset, compressed: e.compressed })
+        }
+    }
+    .None
+}
+
+/// Decode one entry from the in-memory archive bytes.
+pub fn bsa_file_bytes(data: [u8], f: BsaFile) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let total = data.len()
+    if f.compressed {
+        // compressed entry: u32 original_size + LZ4 frame; the record size is the stored
+        // byte count including that 4-byte prefix.
+        if f.size < 4 || f.offset + f.size > total {
+            fail std.Malformed { at: f.offset }
+        }
+        let original = u32_at(data, f.offset).to_u64()
+        let frame = data[f.offset + 4..f.offset + f.size]
+        lz4_decompress_frame(frame, original)?
+    } else {
+        if f.offset + f.size > total {
+            fail std.Malformed { at: f.offset }
+        }
+        data[f.offset..f.offset + f.size].to_vec()
+    }
+}
+
+/// Read one file's decoded bytes from an archive already in memory.
+pub fn bsa_get(data: [u8], folder: str, name: str) -> Option<Vec<u8>> fails { std.Malformed, std.Overflow } {
+    let files = bsa_files(data)?
+    match bsa_find(files, folder, name) {
+        .Some(f) => .Some(bsa_file_bytes(data, f)?),
+        .None => .None,
+    }
+}
+
+// --------------------------------------------------------------------------- ranged reads from disk
+pub fn read_file_range(path: str, off: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if len == 0 {
+        return []
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    let res = try {
+        std.sys.Fs.read_exact_at(fd, off, len)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(fd)
+            fail e
+        }
+    }
+    std.sys.Fs.close_quiet(fd)
+    res
+}
+
+/// Read just the directory of a BSA on disk (header + tables + names) using ranged reads.
+pub fn bsa_directory_from_file(path: str) -> Vec<BsaFile> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let st = std.sys.Fs.stat(path)?
+    let total = st.len
+    if total < 36 {
+        fail std.Malformed { at: 0 }
+    }
+    let header = read_file_range(path, 0, 36)?
+    let bound = bsa_directory_bound(header)
+    let want = std.num.min(bound, total)
+    let prefix = read_file_range(path, 0, want)?
+    bsa_files(prefix)?
+}
+
+/// Read and decompress one file entry from a BSA on disk using ranged reads.
+pub fn bsa_entry_from_file(path: str, f: BsaFile) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if f.compressed {
+        if f.size < 4 {
+            fail std.Malformed { at: f.offset }
+        }
+        let head = read_file_range(path, f.offset, 4)?
+        let original = u32_at(head, 0).to_u64()
+        let frame = read_file_range(path, f.offset + 4, f.size - 4)?
+        lz4_decompress_frame(frame, original)?
+    } else {
+        read_file_range(path, f.offset, f.size)?
+    }
+}
+
+// --------------------------------------------------------------------------- synthetic BSA test builders
+fn push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 24) & 0xFF).to_u8())
+}
+
+fn push_u64_le(mut v: Vec<u8>, x: u64) {
+    let lo: u32 = (x & 0xFFFFFFFF).to_u32()
+    let hi: u32 = (x >> 32).to_u32()
+    push_u32_le(mut v, lo)
+    push_u32_le(mut v, hi)
+}
+
+/// Build an LZ4 frame with one uncompressed block (valid frame, no compression needed).
+fn make_uncompressed_lz4_frame(payload: str) -> Vec<u8> {
+    let f: Vec<u8> = [0x04, 0x22, 0x4D, 0x18, 0x60, 0x40, 0x82]
+    let plen: u32 = payload.len().to_u32()
+    push_u32_le(mut f, plen | 0x80000000)
+    for b in std.bytes.of_str(payload) {
+        f.push(b)
+    }
+    push_u32_le(mut f, 0)
+    f
+}
+
+/// Build a one-folder, one-file BSA v105 for tests.
+fn make_test_bsa(folder: str, name: str, payload: str, compressed: bool) -> Vec<u8> {
+    let data: Vec<u8> = []
+    let flen: u32 = folder.len().to_u32() + 1
+    let nlen: u32 = name.len().to_u32() + 1
+    let frame = if compressed { make_uncompressed_lz4_frame(payload) } else { [] }
+    let stored_raw: Vec<u8> = if compressed {
+        let out: Vec<u8> = []
+        push_u32_le(mut out, payload.len().to_u32())
+        for b in frame {
+            out.push(b)
+        }
+        out
+    } else {
+        std.bytes.of_str(payload)
+    }
+    let stored_size: u32 = stored_raw.len().to_u32()
+    let archive_flags: u32 = if compressed { 7 } else { 3 }
+    // header (36 bytes)
+    data.push(66); data.push(83); data.push(65); data.push(0)
+    push_u32_le(mut data, 105)
+    push_u32_le(mut data, 36)
+    push_u32_le(mut data, archive_flags)
+    push_u32_le(mut data, 1)          // folder count
+    push_u32_le(mut data, 1)          // file count
+    push_u32_le(mut data, flen)
+    push_u32_le(mut data, nlen)
+    push_u32_le(mut data, 0)
+    // folder table entry (24 bytes): hash, count, pad, block offset
+    push_u64_le(mut data, 0x1234)
+    push_u32_le(mut data, 1)
+    push_u32_le(mut data, 0)
+    push_u64_le(mut data, 60)
+    // folder block at 60: name len + name + NUL (len includes NUL)
+    data.push(flen.to_u8())
+    for ch in folder.chars() {
+        let u: u32 = ch
+        data.push(u.to_u8())
+    }
+    data.push(0)
+    // file record: hash, stored size, offset (patched below)
+    push_u64_le(mut data, 0x5678)
+    push_u32_le(mut data, stored_size)
+    let off_pos = data.len()
+    push_u32_le(mut data, 0)
+    // names block
+    for ch in name.chars() {
+        let u: u32 = ch
+        data.push(u.to_u8())
+    }
+    data.push(0)
+    let data_off = data.len().to_u32()
+    data[off_pos] = (data_off & 0xFF).to_u8()
+    data[off_pos + 1] = ((data_off >> 8) & 0xFF).to_u8()
+    data[off_pos + 2] = ((data_off >> 16) & 0xFF).to_u8()
+    data[off_pos + 3] = ((data_off >> 24) & 0xFF).to_u8()
+    for b in stored_raw {
+        data.push(b)
+    }
+    data
+}
+
+test "bsa v105 directory parse and file extraction" {
+    let b = make_test_bsa("strings", "skyrim_english.strings", "hello world", false)
+    let files = bsa_files(b)?
+    assert files.len() == 1
+    assert files[0].folder == "strings"
+    assert files[0].name == "skyrim_english.strings"
+    assert files[0].size == 11
+    assert !files[0].compressed
+    let got = bsa_get(b, "strings", "skyrim_english.strings")?
+    assert got == .Some(std.bytes.of_str("hello world"))
+    assert bsa_get(b, "strings", "nope")? == .None
+}
+
+test "bsa compressed archive decompresses LZ4 frame" {
+    let b = make_test_bsa("strings", "mod_spanish.strings", "abcabcabcabc", true)
+    let files = bsa_files(b)?
+    assert files.len() == 1
+    assert files[0].compressed
+    assert files[0].size > 12
+    let got = bsa_get(b, "strings", "mod_spanish.strings")?
+    assert got == .Some(std.bytes.of_str("abcabcabcabc"))
+}
+
+test "bsa rejects non-BSA header" {
+    let bad: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
+    let ok = try {
+        let f = bsa_files(bad)?
+        let _ = f
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        std.Overflow { .. } => false,
+    }
+    assert ok
+}

@@ -1,0 +1,225 @@
+// Protected-token filter: lines that are pure Papyrus code (function calls, control flow,
+// decompiler artifacts) must never reach the translation models. The word lists follow EET's
+// TB_FonctionsSkyrim protected-function list and the Papyrus keyword set (recovered from the
+// EET4.exe literals with REA, see E:\docs\reverse-eet-rea.md).
+namespace blood_sky_translate
+
+/// Papyrus keywords that are never part of translatable prose (lowercase).
+pub const PROTECTED_WORDS: [str; 40] = [
+    "scriptname", "function", "endfunction", "event", "endevent", "state", "endstate",
+    "property", "endproperty", "group", "endgroup", "guard", "endguard", "if", "elseif",
+    "else", "endif", "while", "endwhile", "return", "set", "none", "true", "false", "auto",
+    "readonly", "const", "hidden", "conditional", "abstract", "native", "int", "float",
+    "bool", "form", "objectvar", "globalvariable", "self", "parent", "as",
+]
+
+/// Protected native/function names (lowercase): EET's TB_FonctionsSkyrim plus common Papyrus
+/// natives. A line only skips translation when EVERY word token is protected, so false
+/// positives on prose are structurally very unlikely.
+pub const PROTECTED_FUNCTIONS: [str; 46] = [
+    "setav", "modav", "damageactorvalue", "forceav", "gotostate", "playanimation",
+    "playsound", "playsoundbyname", "playsoundgame", "playgamebark", "sendanimationevent",
+    "registerformodevent", "unregisterformodevent", "setstage", "setlogalias",
+    "setobjectivecompleted", "setobjectivefailed", "setobjectivevisible", "additem",
+    "removeitem", "getitemcount", "addspell", "removespell", "equipitem", "unequipitem",
+    "moveto", "setpos", "setrotation", "setangle", "translateto", "evaluatepackage",
+    "setrelationshiprank", "playanimationcustom", "setsay", "setoutfit", "showinventorymenu",
+    "setvoicepointcount", "setvalue", "getvalue", "start", "stop", "clear", "disable",
+    "enable", "drop", "reset",
+]
+
+/// Tokens that make a short line look like code even with a single word token.
+const STRONG_MARKERS: [str; 7] = ["(", ")", "=", ";", "::", "&&", "||"]
+
+fn is_punct_byte(b: u8) -> bool {
+    // ()[]{}<>,;:=+-*/!&|"'`~^$?#@%\/  (dots, colons and letters are never stripped)
+    b == 40 || b == 41 || b == 91 || b == 93 || b == 123 || b == 125 || b == 60 || b == 62 ||
+    b == 44 || b == 59 || b == 58 || b == 61 || b == 43 || b == 45 || b == 42 || b == 47 ||
+    b == 33 || b == 38 || b == 124 || b == 34 || b == 39 || b == 96 || b == 126 || b == 94 ||
+    b == 36 || b == 63 || b == 35 || b == 64 || b == 37 || b == 92
+}
+
+/// Strip leading/trailing punctuation from a token (internal dots/colons/underscores kept).
+fn strip_punct(tok: str) -> str {
+    let a: u64 = 0
+    let b: u64 = tok.len()
+    while a < b && is_punct_byte(tok.byte(a)) {
+        a += 1
+    }
+    while b > a && is_punct_byte(tok.byte(b - 1)) {
+        b -= 1
+    }
+    tok[a..b].clone()
+}
+
+fn word_in_keywords(lc: str) -> bool {
+    for w in PROTECTED_WORDS {
+        if w == lc {
+            return true
+        }
+    }
+    false
+}
+
+fn word_in_functions(lc: str) -> bool {
+    for w in PROTECTED_FUNCTIONS {
+        if w == lc {
+            return true
+        }
+    }
+    false
+}
+
+/// True for numeric-ish cores: digits with optional sign/dot, or 0x hex.
+fn is_numeric_core(core: str) -> bool {
+    if core.starts_with("0x") || core.starts_with("0X") {
+        let rest = core[2..core.len()].clone()
+        if rest.is_empty() {
+            return false
+        }
+        for ch in rest.chars() {
+            let c: u32 = ch
+            let hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+            if !hex {
+                return false
+            }
+        }
+        return true
+    }
+    let has_digit = false
+    for ch in core.chars() {
+        let c: u32 = ch
+        if c >= 48 && c <= 57 {
+            has_digit = true
+        } else if c != 46 && c != 43 && c != 45 {
+            return false
+        }
+    }
+    has_digit
+}
+
+/// Split on whitespace; tokens keep their punctuation (stripped later per token).
+fn tokenize_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if !cur.is_empty() {
+                out.push(cur)
+                cur = ""
+            }
+        } else {
+            std.text.push_char(mut cur, ch)
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur)
+    }
+    out
+}
+
+fn has_strong_marker(t: str) -> bool {
+    for m in STRONG_MARKERS {
+        if t.contains(m) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the token is code-like: pure punctuation, decompiler marker (::x), number,
+/// protected word, or an identifier/path (contains a dot or underscore).
+fn token_passes(tok: str) -> bool {
+    if tok.starts_with("::") {
+        return true
+    }
+    let core = strip_punct(tok)
+    if core.is_empty() {
+        return true
+    }
+    if is_numeric_core(core) {
+        return true
+    }
+    let lc = std.text.ascii_lower_str(core)
+    if word_in_keywords(lc) || word_in_functions(lc) {
+        return true
+    }
+    // identifiers, paths and dotted calls (game.setav, my_var, skyrim.esm)
+    core.contains(".") || core.contains("_")
+}
+
+/// True when a whole line is Papyrus code and must not be translated:
+///  - no letters at all (pure symbols/numbers), or
+///  - every word token is protected/numeric/identifier-like, and the line has at least two
+///    tokens or a strong code marker (single common words like "Start" go to the decision
+///    model instead, which is safer for prose).
+/// Comments (`;` to end of line) are ignored. Prose always contains at least one unprotected
+/// word, so it is never flagged.
+pub fn is_protected_code(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() {
+        return false
+    }
+    let letters: u64 = 0
+    for ch in t.chars() {
+        let c: u32 = ch
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 192 {
+            letters += 1
+        }
+    }
+    if letters == 0 {
+        return true
+    }
+    let toks = tokenize_ws(t)
+    let ntok: u64 = 0
+    for tok in toks {
+        if tok.starts_with(";") {
+            break
+        }
+        ntok += 1
+    }
+    if ntok == 0 {
+        return true
+    }
+    if ntok < 2 && !has_strong_marker(t) {
+        return false
+    }
+    let i: u64 = 0
+    while i < ntok {
+        if !token_passes(toks[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "protected code lines are detected" {
+    assert is_protected_code("Utility.Wait(0.5)")
+    assert is_protected_code("Utility.Wait(0.5) ; wait half a second")
+    assert is_protected_code("::temp1 = 5")
+    assert is_protected_code("0 == 1")
+    assert is_protected_code("If 0 == 1 EndIf")
+    assert is_protected_code("Game.GetFormFromFile(0x14, \"skyrim.esm\")")
+    assert is_protected_code("50%")
+    assert is_protected_code("***")
+    assert is_protected_code("; pure comment")
+}
+
+test "prose is never flagged as code" {
+    assert !is_protected_code("Hello (world)")
+    assert !is_protected_code("Set the table")
+    assert !is_protected_code("Return to Whiterun")
+    assert !is_protected_code("Game over, man")
+    assert !is_protected_code("I used to be an adventurer like you")
+    assert !is_protected_code("¿Qué pasa?")
+    assert !is_protected_code("Start")
+    assert !is_protected_code("None shall pass")
+    assert !is_protected_code("Setav Health 50")
+}
+
+test "empty and whitespace lines are not code" {
+    assert !is_protected_code("")
+    assert !is_protected_code("   ")
+}

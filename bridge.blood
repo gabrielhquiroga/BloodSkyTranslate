@@ -1,0 +1,159 @@
+﻿// LLM bridge client: Ollama-compatible /api/chat (local basalt-ollama-bridge.py on :11435
+// or a real Ollama server). HTTP is done with curl.exe so no TLS/net package is needed.
+namespace blood_sky_translate
+
+pub const QUERY: str = "Estas traduciendo textos de un mod de Skyrim (Skyrim Special Edition) del ingles al espanol. Usa espanol natural e idiomatico. Antes de traducir cualquier nombre propio, lugar, criatura, objeto, faccion, interfaz o termino del juego, consulta la tool buscar_termino con el termino en ingles y usa la traduccion oficial que devuelva.\nREGLAS ESTRICTAS:\n- Conserva EXACTAMENTE todas las etiquetas entre angulos (<Alias=...>, <Global=...>, <b>, <i>, <font ...>) y los marcadores [pagebreak]: copielas tal cual, en el mismo orden y la misma cantidad.\n- No traduzcas el contenido de los atributos (face, src, width, height, size, align) ni los nombres de archivo.\n- Respeta la estructura del original: mismo numero de lineas y mismos saltos de linea.\n- No agregues puntuacion final si el original no la tiene; no agregues espacios, saltos de linea, comillas, caracteres ni etiquetas extra.\n- No envuelvas la traduccion en comillas ni en bloques de codigo.\n- Devuelve unicamente la traduccion, sin comentarios, notas ni texto extra.\n\n\n[TEXT TO TRANSLATE]"
+
+pub const QUERY_HTML: str = "Estas traduciendo el texto de un libro de Skyrim (Skyrim Special Edition) del ingles al espanol. Usa espanol natural e idiomatico. Antes de traducir cualquier nombre propio, lugar, criatura, objeto, faccion o termino del juego, consulta la tool buscar_termino con el termino en ingles y usa la traduccion oficial que devuelva.\nREGLAS ESTRICTAS:\n- Conserva EXACTAMENTE todas las etiquetas HTML y sus atributos (<p ...>, </p>, <font ...>, </font>, <i>, </i>, <b>, </b>, <img ...>, <br/>, <br>), marcadores como [pagebreak] y cualquier <Alias=...> o <Global=...>: copielos tal cual, en el mismo orden y la misma cantidad.\n- Conserva los saltos de linea y los espacios en blanco.\n- No traduzcas el texto que esta dentro de los atributos (face, src, width, height, size, align) ni los nombres de archivo.\n- No agregues puntuacion final si el original no la tiene; no agregues espacios, saltos de linea, comillas, caracteres ni etiquetas extra.\n- No envuelvas la traduccion en comillas ni en bloques de codigo.\n- Devuelve unicamente la traduccion, sin comentarios, notas ni texto extra.\n\n\n[TEXT TO TRANSLATE]"
+
+/// Escape a string as a JSON string body (without the surrounding quotes).
+pub fn json_escape(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c < 32 {
+            // other control chars: drop (never present in Skyrim text)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// Build the JSON request body for Ollama /api/chat.
+pub fn chat_body(model: str, prompt: str) -> str {
+    let out = "{\"model\":\""
+    out.push(json_escape(model))
+    out.push("\",\"messages\":[{\"role\":\"user\",\"content\":\"")
+    out.push(json_escape(prompt))
+    out.push("\"}],\"stream\":false,\"options\":{\"temperature\":0.1}}")
+    out
+}
+
+/// POST a JSON body to an HTTP endpoint with curl.exe and return the response body.
+pub fn http_post_json(url: str, body: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let temp = std.sys.Env.var("TEMP") ?? "."
+    let path = "${temp}\\skytr_http_req.json"
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(body))?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let cmd = std.sys.command("curl.exe")
+    cmd.args.push("-s")
+    cmd.args.push("-S")
+    cmd.args.push("-m")
+    cmd.args.push(std.text.show(timeout_s))
+    cmd.args.push("-H")
+    cmd.args.push("Content-Type: application/json")
+    cmd.args.push("--data-binary")
+    cmd.args.push("@${path}")
+    cmd.args.push(url.clone())
+    let outp = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let ok_status = match outp.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok_status {
+        return .None
+    }
+    .Some(outp.stdout)
+}
+
+/// Call the bridge and return the assistant content, or None on any transport/parse error.
+pub fn bridge_chat(bridge_url: str, model: str, text: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let is_html = text.contains("<") || text.contains("[pagebreak]")
+    let q = if is_html { QUERY_HTML } else { QUERY }
+    let prompt = q.replace("[TEXT TO TRANSLATE]", text)
+    let body = chat_body(model, prompt)
+    let resp = http_post_json(bridge_url, body, timeout_s)
+    let stdout = match resp {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let raw = std.bytes.of_str(stdout)
+    let cur = std.json.Cursor.new(raw)
+    let content = try {
+        let m = cur.field("message")?
+        let c2 = m.field("content")?
+        c2.as_str()?
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+    if content.trim().is_empty() {
+        .None
+    } else {
+        .Some(content)
+    }
+}
+
+test "json_escape escapes quotes, newlines and backslashes" {
+    assert json_escape("a\"b\\c\nd\te") == "a\\\"b\\\\c\\nd\\te"
+    assert json_escape("ñandú") == "ñandú"
+}
+
+test "chat_body embeds escaped prompt and model" {
+    let b = chat_body("qwen4-basalt", "Hola \"mundo\"")
+    assert b.contains("\"model\":\"qwen4-basalt\"")
+    assert b.contains("\"content\":\"Hola \\\"mundo\\\"\"")
+    assert b.contains("\"stream\":false")
+}
+
+
+/// Diagnostic: run one bridge call and describe every step.
+pub fn bridge_debug(bridge_url: str, model: str, text: str, timeout_s: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let is_html = text.contains("<") || text.contains("[pagebreak]")
+    let q = if is_html { QUERY_HTML } else { QUERY }
+    let prompt = q.replace("[TEXT TO TRANSLATE]", text)
+    let body = chat_body(model, prompt)
+    let temp = std.sys.Env.var("TEMP") ?? "."
+    let path = "${temp}\\skytr_bridge_req.json"
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(body))?
+    } catch {
+        std.sys.IoError { .. } => return "write failed: ${path}",
+    }
+    let cmd = std.sys.command("curl.exe")
+    cmd.args.push("-s")
+    cmd.args.push("-S")
+    cmd.args.push("-m")
+    cmd.args.push(std.text.show(timeout_s))
+    cmd.args.push("-H")
+    cmd.args.push("Content-Type: application/json")
+    cmd.args.push("--data-binary")
+    cmd.args.push("@${path}")
+    cmd.args.push(bridge_url.clone())
+    let outp = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return "run_status failed (curl not found?)",
+    }
+    let st = match outp.status {
+        .Code { code } => std.text.show(code),
+        _ => "non-code",
+    }
+    let stdout = std.bytes.of_str(outp.stdout)
+    let cur = std.json.Cursor.new(stdout)
+    let content = try {
+        let m = cur.field("message")?
+        let c2 = m.field("content")?
+        c2.as_str()?
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+    "path=${path} status=${st} stdout_len=${outp.stdout.len()} stderr=${outp.stderr} content=${content}"
+}

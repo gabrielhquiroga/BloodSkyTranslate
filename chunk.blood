@@ -1,0 +1,320 @@
+﻿// Lossless text chunking for LLM translation and QA checks on chunk output.
+namespace blood_sky_translate
+
+/// Count non-overlapping occurrences of `needle` in `s` (split based, byte safe).
+pub fn count_substr(s: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0
+    }
+    s.split(needle).len() - 1
+}
+
+fn count_byte(s: str, b: u8) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == b {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+/// Number of printf placeholders (%s, %d, %.1f...).
+fn count_printf(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    let L = s.len()
+    while i + 1 < L {
+        if s.byte(i) == 37 {
+            let c = s.byte(i + 1)
+            if c == 115 || c == 100 {
+                n += 1
+                i += 2
+                continue
+            }
+            if c == 46 && i + 3 < L {
+                let c2 = s.byte(i + 3)
+                if c2 == 102 {
+                    n += 1
+                    i += 4
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+/// Sorted list of `<...>` tags of `s` (unclosed trailing `<` kept as is).
+pub fn collect_tags(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = s.clone()
+    loop {
+        let a = rest.split("<")
+        if a.len() < 2 {
+            break
+        }
+        let tail = a[1]
+        rest = tail.clone()
+        let b = rest.split(">")
+        if b.len() < 2 {
+            out.push("<${rest}")
+            rest = ""
+            break
+        }
+        out.push("<${b[0]}>")
+        rest = std.text.join(b.slice(1, b.len()), ">")
+    }
+    out.sort()
+    out
+}
+
+/// QA a translated chunk against its source. Returns "" when OK, else a problem tag.
+pub fn qa_chunk(src: str, dst: str) -> str {
+    if dst.trim().is_empty() {
+        return "empty"
+    }
+    if dst.contains("\u{FFFD}") {
+        return "replacement-char"
+    }
+    let ts = collect_tags(src)
+    let td = collect_tags(dst)
+    if ts != td {
+        return "tags mismatch"
+    }
+    if count_substr(src, "[pagebreak]") != count_substr(dst, "[pagebreak]") {
+        return "pagebreak mismatch"
+    }
+    if count_byte(src, 123) != count_byte(dst, 123) || count_byte(src, 125) != count_byte(dst, 125) {
+        return "brace mismatch"
+    }
+    if count_printf(src) != count_printf(dst) {
+        return "printf mismatch"
+    }
+    // same number of lines: newlines are kept whole by the chunker, the model must not merge or split them
+    let nls = count_substr(src, "\n")
+    let nld = count_substr(dst, "\n")
+    if nls != nld {
+        return "line count mismatch"
+    }
+    let sl = src.trim().len()
+    let dl = dst.trim().len()
+    if sl >= 20 {
+        if dl * 100 < sl * 45 || dl * 100 > sl * 240 {
+            return "length ratio"
+        }
+    }
+    ""
+}
+
+/// Remove trailing "</p>" closers that the model added beyond the source's count.
+pub fn strip_extra_closing_p(src: str, dst: str) -> str {
+    let need = count_substr(src, "</p>")
+    let m = count_substr(dst, "</p>")
+    let mut_m = m
+    let out = dst.clone()
+    while mut_m > need && out.ends_with("</p>") {
+        let n = out.len()
+        let cut = out[0..n - 4].clone()
+        out = cut
+        mut_m -= 1
+    }
+    out
+}
+
+/// Split an over-long atom on tag/word boundaries, never inside `<...>` or `[pagebreak]`.
+pub fn hard_split_token(s: str, max_chars: u64) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur = ""
+    let in_tag = false
+    for ch in s.chars() {
+        let c: u32 = ch
+        std.text.push_char(mut cur, ch)
+        if c == 60 || c == 91 {
+            in_tag = true
+        } else if c == 62 || c == 93 {
+            if in_tag {
+                in_tag = false
+                tokens.push(cur)
+                cur = ""
+            }
+        } else if (c == 32 || c == 10) && !in_tag {
+            tokens.push(cur)
+            cur = ""
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur)
+    }
+    let out: Vec<str> = []
+    let chunk = ""
+    for t in tokens {
+        if t.len() > max_chars {
+            if !chunk.is_empty() {
+                out.push(chunk)
+                chunk = ""
+            }
+            let pieces = char_cut(t, max_chars)
+            for p in pieces {
+                out.push(p.clone())
+            }
+            continue
+        }
+        if !chunk.is_empty() && chunk.len() + t.len() > max_chars {
+            out.push(chunk)
+            chunk = ""
+        }
+        chunk.push(t)
+    }
+    if !chunk.is_empty() {
+        out.push(chunk)
+    }
+    out
+}
+
+/// Cut a string into pieces of at most max_bytes bytes on char boundaries.
+pub fn char_cut(s: str, max_bytes: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for ch in s.chars() {
+        let one = std.text.from_scalar(ch)
+        if !cur.is_empty() && cur.len() + one.len() > max_bytes {
+            out.push(cur)
+            cur = ""
+        }
+        cur.push(one)
+    }
+    if !cur.is_empty() {
+        out.push(cur)
+    }
+    out
+}
+
+/// Group `text` into chunks of at most `max_chars` bytes without losing any byte:
+/// sentence/line atoms stay whole; over-long atoms are hard-split on tags/words.
+pub fn build_chunks(text: str, max_chars: u64) -> Vec<str> {
+    if text.len() <= max_chars || max_chars == 0 {
+        return [text.clone()]
+    }
+    let atoms: Vec<str> = []
+    let cur = ""
+    let pend_end = false
+    let ws_after = false
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c == 10 {
+            std.text.push_char(mut cur, ch)
+            atoms.push(cur)
+            cur = ""
+            pend_end = false
+            ws_after = false
+            continue
+        }
+        if c == 32 || c == 9 || c == 13 {
+            std.text.push_char(mut cur, ch)
+            if pend_end {
+                ws_after = true
+            }
+            continue
+        }
+        if pend_end && ws_after {
+            atoms.push(cur)
+            cur = ""
+            pend_end = false
+            ws_after = false
+        }
+        std.text.push_char(mut cur, ch)
+        let closer = c == 34 || c == 39 || c == 8221 || c == 8217 || c == 41 || c == 93 || c == 187
+        if c == 46 || c == 63 || c == 33 || c == 8230 {
+            pend_end = true
+            ws_after = false
+        } else if closer && pend_end {
+            // keep the sentence as ended
+        } else {
+            pend_end = false
+            ws_after = false
+        }
+    }
+    if !cur.is_empty() {
+        atoms.push(cur)
+    }
+    let joined = ""
+    let i: u64 = 0
+    while i < atoms.len() {
+        joined.push(atoms[i].clone())
+        i += 1
+    }
+    if joined != text {
+        return char_cut(text, max_chars)
+    }
+    let chunks: Vec<str> = []
+    let chunk = ""
+    for a in atoms {
+        let alen = a.len()
+        if alen > max_chars {
+            if !chunk.is_empty() {
+                chunks.push(chunk)
+                chunk = ""
+            }
+            let pieces = hard_split_token(a, max_chars)
+            for p in pieces {
+                chunks.push(p.clone())
+            }
+            continue
+        }
+        if !chunk.is_empty() && chunk.len() + alen > max_chars {
+            chunks.push(chunk)
+            chunk = ""
+        }
+        chunk.push(a.clone())
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk)
+    }
+    chunks
+}
+
+test "chunks are lossless and within budget" {
+    let text = "First sentence here. Second one! Third? And a long one that keeps going without stop and goes on and on until it passes the limit for sure.\nNew line\n\nAnother paragraph with <i>tags</i> and [pagebreak] markers."
+    let chunks = build_chunks(text, 60)
+    assert chunks.len() > 1
+    let back = ""
+    for c in chunks {
+        assert c.len() <= 60
+        back.push(c)
+    }
+    assert back == text
+}
+
+test "hard split never cuts a tag" {
+    let s = "<p align='center'>Hello world this is a long line</p>"
+    let pieces = hard_split_token(s, 20)
+    let back = ""
+    for p in pieces {
+        assert p.len() <= 20
+        back.push(p)
+    }
+    assert back == s
+}
+
+test "qa catches tag and placeholder problems" {
+    assert qa_chunk("Hello world, this is fine.", "Hola mundo, esto está bien.") == ""
+    assert qa_chunk("Keep <b>bold</b> text", "Mantén <b>negrita</b> texto") == ""
+    assert qa_chunk("Keep <b>bold</b> text", "Mantén negrita texto") != ""
+    assert qa_chunk("Deal %s damage to %d foes", "Hace %s de daño a %d enemigos") == ""
+    assert qa_chunk("Deal %s damage to %d foes", "Hace daño a enemigos") != ""
+    assert qa_chunk("", "") != "" // empty dst fails
+    assert qa_chunk("One line\nSecond line", "Primera línea\nSegunda línea") == ""
+    assert qa_chunk("One line\nSecond line", "Primera línea\nSegunda línea\nTercera") != ""
+    assert qa_chunk("One line\nSecond line", "Primera línea Segunda línea") != ""
+}
+
+test "strip extra closing paragraph tag" {
+    let src = "<p align='left'>One. Two. "
+    let dst = "<p align='left'>Uno. Dos. </p>"
+    let fixed = strip_extra_closing_p(src, dst)
+    assert fixed == "<p align='left'>Uno. Dos. "
+}

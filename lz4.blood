@@ -1,0 +1,216 @@
+// LZ4 frame + block decompression (raw RFC 1951-style LZ4 block format inside the
+// standard LZ4 frame format). Skyrim SE BSA v105 compressed archives store each file as
+// u32 compressed_size followed by one LZ4 frame.
+namespace blood_sky_translate
+
+/// Decompress one raw LZ4 block (no frame header). Pure byte loop with overlapping copies.
+pub fn lz4_decompress_block(src: [u8]) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let out: Vec<u8> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let token = src[i]
+        i += 1
+        let mut_lit: u64 = (token >> 4).to_u64()
+        if mut_lit == 15 {
+            let cont = true
+            while cont {
+                if i >= n {
+                    fail std.Malformed { at: i }
+                }
+                let b = src[i]
+                i += 1
+                mut_lit += b.to_u64()
+                if b != 255 {
+                    cont = false
+                }
+            }
+        }
+        if i + mut_lit > n {
+            fail std.Malformed { at: i }
+        }
+        let k: u64 = 0
+        while k < mut_lit {
+            out.push(src[i + k])
+            k += 1
+        }
+        i += mut_lit
+        if i >= n {
+            break
+        }
+        if i + 2 > n {
+            fail std.Malformed { at: i }
+        }
+        let lo: u64 = src[i].to_u64()
+        let hi: u64 = src[i + 1].to_u64()
+        i += 2
+        let offset = lo | (hi << 8)
+        if offset == 0 || offset > out.len() {
+            fail std.Malformed { at: i }
+        }
+        let mut_match: u64 = (token & 0x0F).to_u64()
+        if mut_match == 15 {
+            let cont = true
+            while cont {
+                if i >= n {
+                    fail std.Malformed { at: i }
+                }
+                let b = src[i]
+                i += 1
+                mut_match += b.to_u64()
+                if b != 255 {
+                    cont = false
+                }
+            }
+        }
+        mut_match += 4
+        let start = out.len() - offset
+        let m: u64 = 0
+        while m < mut_match {
+            let b = out[start + m]
+            out.push(b)
+            m += 1
+        }
+    }
+    out
+}
+
+/// Decompress one LZ4 frame and require exactly `expected` bytes.
+/// Supports frames with independent blocks, optional content size, optional block
+/// checksum (skipped) and optional content checksum (skipped); no dictionary.
+pub fn lz4_decompress_frame(src: [u8], expected: u64) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let n = src.len()
+    if n < 7 {
+        fail std.Malformed { at: 0 }
+    }
+    if src[0] != 0x04 || src[1] != 0x22 || src[2] != 0x4D || src[3] != 0x18 {
+        fail std.Malformed { at: 0 }
+    }
+    let flg = src[4]
+    let version = (flg >> 6) & 0x03
+    if version != 1 {
+        fail std.Malformed { at: 4 }
+    }
+    if (flg & 0x01) != 0 {
+        // preset dictionary not supported
+        fail std.Malformed { at: 4 }
+    }
+    let has_content_size = (flg & 0x08) != 0
+    let has_content_checksum = (flg & 0x04) != 0
+    let has_block_checksum = (flg & 0x10) != 0
+    let block_independent = (flg & 0x20) != 0
+    if !block_independent {
+        fail std.Malformed { at: 4 }
+    }
+    let i: u64 = 6
+    if has_content_size {
+        i += 8
+    }
+    i += 1 // header checksum
+    if i > n {
+        fail std.Malformed { at: i }
+    }
+    let out: Vec<u8> = []
+    let done = false
+    while !done {
+        if i + 4 > n {
+            fail std.Malformed { at: i }
+        }
+        let raw_size = u32_at(src, i)
+        i += 4
+        if raw_size == 0 {
+            done = true
+            break
+        }
+        let is_uncompressed = (raw_size & 0x80000000) != 0
+        let bsize = (raw_size & 0x7FFFFFFF).to_u64()
+        if bsize == 0 || i + bsize > n {
+            fail std.Malformed { at: i }
+        }
+        if is_uncompressed {
+            let k: u64 = 0
+            while k < bsize {
+                out.push(src[i + k])
+                k += 1
+            }
+        } else {
+            let blk = lz4_decompress_block(src[i..i + bsize])?
+            for b in blk {
+                out.push(b)
+            }
+        }
+        i += bsize
+        if has_block_checksum {
+            i += 4
+            if i > n {
+                fail std.Malformed { at: i }
+            }
+        }
+        if out.len() > expected {
+            fail std.Malformed { at: i }
+        }
+    }
+    if has_content_checksum {
+        i += 4
+    }
+    if out.len() != expected {
+        fail std.Malformed { at: out.len() }
+    }
+    out
+}
+
+test "lz4 block decodes literals with overlapping match" {
+    // token 0x35: 3 literals "abc", match length 5+4=9, offset 3 -> "abcabcabcabc"
+    let blk: Vec<u8> = [0x35, 0x61, 0x62, 0x63, 0x03, 0x00]
+    let out = lz4_decompress_block(blk)?
+    assert out == std.bytes.of_str("abcabcabcabc")
+}
+
+test "lz4 frame decodes compressed and uncompressed blocks" {
+    // frame: FLG 0x60 (v1, independent, no checksums), BD 0x40, HC 0x82
+    let comp: Vec<u8> = [
+        0x04, 0x22, 0x4D, 0x18, 0x60, 0x40, 0x82,
+        0x06, 0x00, 0x00, 0x00,
+        0x35, 0x61, 0x62, 0x63, 0x03, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ]
+    let out = lz4_decompress_frame(comp, 12)?
+    assert out == std.bytes.of_str("abcabcabcabc")
+
+    let raw: Vec<u8> = [
+        0x04, 0x22, 0x4D, 0x18, 0x60, 0x40, 0x82,
+        0x05, 0x00, 0x00, 0x80,
+        0x68, 0x65, 0x6C, 0x6C, 0x6F,
+        0x00, 0x00, 0x00, 0x00,
+    ]
+    let out2 = lz4_decompress_frame(raw, 5)?
+    assert out2 == std.bytes.of_str("hello")
+}
+
+test "lz4 frame rejects wrong size and bad magic" {
+    let raw: Vec<u8> = [
+        0x04, 0x22, 0x4D, 0x18, 0x60, 0x40, 0x82,
+        0x05, 0x00, 0x00, 0x80,
+        0x68, 0x65, 0x6C, 0x6C, 0x6F,
+        0x00, 0x00, 0x00, 0x00,
+    ]
+    let bad = try {
+        let x = lz4_decompress_frame(raw, 6)?
+        let _ = x
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        std.Overflow { .. } => false,
+    }
+    assert bad
+    let junk: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let bad2 = try {
+        let x = lz4_decompress_frame(junk, 4)?
+        let _ = x
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        std.Overflow { .. } => false,
+    }
+    assert bad2
+}
