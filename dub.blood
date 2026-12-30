@@ -1,0 +1,710 @@
+// Dubbing module (S7-S8): voice-file inventory for mods that ship their own audio.
+// v1 reads loose .fuz/.xwm/.wav under <mod-dir>/sound/voice/<plugin-dir>/<voice-type>/
+// (BSA voice archives come later) and maps each file to the INFO response named
+// by its filename convention <quest>_<topic>_<8hex FormID>_<n> / <topic>__<fid>_<n>:
+// the FormID is matched by low 24 bits inside the folder's plugin dependency chain
+// (the plugin itself first, then its MAST masters, xEdit-style — E2 rule: USSEP
+// INFOs carry master indices in the high byte, the audio files export 00), and n
+// is the 1-based response index (the ordered NAM1 subrecords of the INFO).
+// Localized plugins (all SSE masters) store NAM1 as 4-byte string IDs resolved
+// through the EN companion table; other plugins carry inline text.
+namespace blood_sky_translate
+
+/// One voice file found on disk.
+pub struct DubAudio {
+    plugin_dir: str,
+    voice_type: str,
+    fid: u32,
+    resp: u64,
+    file_name: str,
+}
+
+/// One inventory row (TSV columns: plugin, voice_type, fid, resp, text, audio, es).
+pub struct DubRow {
+    plugin: str,
+    voice_type: str,
+    fid: str,
+    resp: str,
+    text: str,
+    audio: str,
+    es: str,
+}
+
+/// Inventory result: rows plus summary counters.
+pub struct DubInventory {
+    rows: Vec<DubRow>,
+    total: u64,
+    mapped: u64,
+    unmapped: u64,
+    with_text: u64,
+    es_yes: u64,
+    es_no: u64,
+    skipped: u64,
+}
+
+/// Parse an 8-digit lowercase/uppercase hex FormID.
+pub fn parse_hex8(s: str) -> Option<u32> {
+    if s.len() != 8 {
+        return .None
+    }
+    let v: u32 = 0
+    for ch in s.chars() {
+        let c: u32 = ch
+        let d = if c >= 48 && c <= 57 {
+            c - 48
+        } else if c >= 97 && c <= 102 {
+            c - 97 + 10
+        } else if c >= 65 && c <= 70 {
+            c - 65 + 10
+        } else {
+            return .None
+        }
+        v = (v << 4) | d
+    }
+    .Some(v)
+}
+
+/// Parse a voice filename `<...>_<8hex>_<n>.(fuz|xwm)` into (fid, resp).
+/// The quest/topic prefix is ignored (the TSV does not carry it); both observed
+/// shapes work: `topic__fid_n` and `quest_topic_fid_n`.
+pub fn parse_voice_name(name: str) -> Option<(u32, u64)> {
+    let lower = std.text.ascii_lower_str(name)
+    let base = if lower.ends_with(".fuz") || lower.ends_with(".xwm") || lower.ends_with(".wav") {
+        lower[0..lower.len() - 4].clone()
+    } else {
+        return .None
+    }
+    let fields = base.split("_")
+    if fields.len() < 3 {
+        return .None
+    }
+    let n = fields[fields.len() - 1]
+    let fid_s = fields[fields.len() - 2]
+    let resp = std.num.parse_u64(n) ?? 0
+    if resp < 1 {
+        return .None
+    }
+    let fid = match parse_hex8(fid_s) {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    .Some((fid, resp))
+}
+
+/// One dependency step of a folder plugin: INFO texts, the low-24 index and the
+/// plugin's MAST masters (the dependencies that must be read together, xEdit-style).
+pub struct PluginTexts {
+    by_fid: Map<u32, Vec<str>>,
+    low24: Map<u32, u32>,
+    masters: Vec<str>,
+}
+
+/// INFO responses of one plugin: full FormID -> ordered response texts (response
+/// n, 1-based, is texts[n-1]; one entry per NAM1 subrecord in file order).
+/// Localized plugins (TES4 flag 0x80 — all SSE masters) store NAM1 as a 4-byte
+/// string ID resolved through the EN companion table; other plugins carry inline
+/// text. A 4-byte NAM1 in a localized plugin whose ID is missing resolves to "".
+pub fn info_map_texts(recs: Vec<Record>, ids: Map<u32, str>, localized: bool) -> Map<u32, Vec<str>> {
+    let m = Map.new<u32, Vec<str>>()
+    for r in recs {
+        if r.sig != "INFO" {
+            continue
+        }
+        let texts: Vec<str> = []
+        for s in r.subs {
+            if s.st != "NAM1" {
+                continue
+            }
+            if localized && s.data.len() == 4 {
+                let id = u32_at(s.data, 0)
+                match ids.lookup(id) {
+                    .Some(t) => texts.push(t),
+                    .None => texts.push(""),
+                }
+            } else {
+                texts.push(decode_text(s.data))
+            }
+        }
+        m.insert(r.fid, texts)
+    }
+    m
+}
+
+/// low24 FormID -> first full FormID seen (for the E2 low-24-bits fallback).
+pub fn low24_index(by_fid: Map<u32, Vec<str>>) -> Map<u32, u32> {
+    let m = Map.new<u32, u32>()
+    for fid in by_fid.keys_view() {
+        let l = fid & 0xFFFFFF
+        match m.lookup(l) {
+            .None => {
+                m.insert(l, fid)
+            }
+            .Some(_) => {}
+        }
+    }
+    m
+}
+
+/// Resolve an audio FormID across a dependency chain (own plugin first, then its
+/// MAST masters): inside each step an exact full-fid match wins, then the
+/// low-24-bits fallback (audio files export index 00 while records keep their
+/// master's index in the high byte). Returns (chain position, full FormID).
+pub fn resolve_chain(chain: Vec<u64>, texts: Vec<PluginTexts>, fid: u32) -> Option<(u64, u32)> {
+    let i: u64 = 0
+    while i < chain.len() {
+        let t = texts[chain[i]]
+        if t.by_fid.lookup(fid).is_some() {
+            return .Some((i, fid))
+        }
+        match t.low24.lookup(fid & 0xFFFFFF) {
+            .Some(full) => return .Some((i, full)),
+            .None => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+/// File name part of a path (both separators).
+pub fn path_basename(p: str) -> str {
+    let n = p.len()
+    let i = n
+    while i > 0 {
+        let b = p.byte(i - 1)
+        if b == 92 || b == 47 {
+            return p[i..n].clone()
+        }
+        i -= 1
+    }
+    p.clone()
+}
+
+/// Serialize inventory rows to TSV (header + escaped fields).
+pub fn inventory_to_tsv(rows: Vec<DubRow>) -> str {
+    let out = "plugin\tvoice_type\tfid\tresp\ttext\taudio\tes\n"
+    for r in rows {
+        out.push(esc_field(r.plugin))
+        out.push("\t")
+        out.push(esc_field(r.voice_type))
+        out.push("\t")
+        out.push(esc_field(r.fid))
+        out.push("\t")
+        out.push(esc_field(r.resp))
+        out.push("\t")
+        out.push(esc_field(r.text))
+        out.push("\t")
+        out.push(esc_field(r.audio))
+        out.push("\t")
+        out.push(esc_field(r.es))
+        out.push("\n")
+    }
+    out
+}
+
+/// Human summary of an inventory (stdout).
+pub fn inventory_summary(inv: DubInventory) -> str {
+    let out = "dubbing inventory: total=${inv.total} mapped=${inv.mapped} unmapped=${inv.unmapped} with_text=${inv.with_text}"
+    if inv.es_yes > 0 || inv.es_no > 0 {
+        out.push(" es_yes=${inv.es_yes} es_no=${inv.es_no}")
+    }
+    if inv.skipped > 0 {
+        out.push(" skipped=${inv.skipped}")
+    }
+    out.push("\n")
+    let counts = Map.new<str, u64>()
+    for r in inv.rows {
+        let c = counts.lookup(r.voice_type) ?? 0
+        counts.insert(r.voice_type.clone(), c + 1)
+    }
+    for vt in counts.keys_view() {
+        let n = counts.lookup(vt) ?? 0
+        out.push("  ${vt}: ${n}\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem stage
+// ---------------------------------------------------------------------------
+
+fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn list_dir_quiet(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => [] }
+}
+
+/// parse_plugin without failing the caller: None on I/O, malformed or overflow.
+fn parse_plugin_quiet(path: str) -> Option<(Vec<Sub>, Vec<Record>)> needs { std.sys.Fs } {
+    let r = try { parse_plugin(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(r)
+}
+
+fn is_audio_file(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(".fuz") || lower.ends_with(".xwm") || lower.ends_with(".wav")
+}
+
+/// Scan <root>/sound/voice/<plugin-dir>/<voice-type>/*.{fuz,xwm,wav} (loose files).
+/// Files whose names do not follow the <...>_<8hex>_<n> convention are counted as
+/// skipped (copy duplicates with a " (2)" suffix, strays) instead of lost silently.
+pub fn scan_voice_audio(root: str) -> (Vec<DubAudio>, u64) needs { std.sys.Fs } {
+    let sound = std.path.join(root, "sound")
+    let voice_root = std.path.join(sound, "voice")
+    let out: Vec<DubAudio> = []
+    let skipped: u64 = 0
+    let plugin_entries = list_dir_quiet(voice_root)
+    for e in plugin_entries {
+        if e.kind != std.sys.FileKind.Dir {
+            continue
+        }
+        if e.hidden {
+            continue
+        }
+        let plugin_dir = e.name.clone()
+        let pdir = std.path.join(voice_root, plugin_dir)
+        let vt_entries = list_dir_quiet(pdir)
+        for v in vt_entries {
+            if v.kind != std.sys.FileKind.Dir {
+                continue
+            }
+            if v.hidden {
+                continue
+            }
+            let vt = v.name.clone()
+            let vtp = std.path.join(pdir, vt)
+            let file_entries = list_dir_quiet(vtp)
+            for f in file_entries {
+                if f.kind != std.sys.FileKind.File {
+                    continue
+                }
+                if f.hidden {
+                    continue
+                }
+                if !is_audio_file(f.name) {
+                    continue
+                }
+                match parse_voice_name(f.name) {
+                    .Some(pair) => {
+                        out.push(DubAudio {
+                            plugin_dir: plugin_dir.clone(),
+                            voice_type: vt.clone(),
+                            fid: pair.0,
+                            resp: pair.1,
+                            file_name: f.name.clone(),
+                        })
+                    }
+                    .None => {
+                        skipped += 1
+                    }
+                }
+            }
+        }
+    }
+    (out, skipped)
+}
+
+/// Plugin file for a voice folder: <root>/<folder>, then <game>/<folder>, then
+/// --plugin-esp when its base name matches the folder (case-insensitive).
+pub fn plugin_file_for(plugin_dir: str, root: str, game: Option<str>, plugin_esp: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let c1 = std.path.join(root, plugin_dir)
+    if exists_quiet(c1) {
+        return .Some(c1)
+    }
+    match game {
+        .Some(g) => {
+            let c2 = std.path.join(g, plugin_dir)
+            if exists_quiet(c2) {
+                return .Some(c2)
+            }
+        }
+        .None => {}
+    }
+    match plugin_esp {
+        .Some(p) => {
+            let b = std.text.ascii_lower_str(path_basename(p))
+            if b == std.text.ascii_lower_str(plugin_dir) {
+                return .Some(p.clone())
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+/// Whether an equivalent file exists in the ES voices pack (same plugin-dir,
+/// voice type and name; Windows lookups are case-insensitive).
+pub fn es_coverage(audio: DubAudio, es_dir: str) -> bool needs { std.sys.Fs } {
+    let inner = std.path.join(es_dir, audio.plugin_dir)
+    let mid = std.path.join(inner, audio.voice_type)
+    let p = std.path.join(mid, audio.file_name)
+    exists_quiet(p)
+}
+
+/// A master lives next to its dependent plugin or in the game Data directory.
+fn master_file(name: str, plugin_path: str, game: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let pd = dir_of(plugin_path)
+    let c1 = std.path.join(pd, name)
+    if exists_quiet(c1) {
+        return .Some(c1)
+    }
+    match game {
+        .Some(g) => {
+            let c2 = std.path.join(g, name)
+            if exists_quiet(c2) {
+                return .Some(c2)
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+/// Load one plugin's texts into the cache (parsed once per path) and return its
+/// cache position.
+fn cache_index_for(path: str, mut cache_paths: Vec<str>, mut cache_texts: Vec<PluginTexts>) -> u64 needs { std.sys.Fs } {
+    let k: u64 = 0
+    while k < cache_paths.len() {
+        if cache_paths[k] == path {
+            return k
+        }
+        k += 1
+    }
+    let idx = cache_paths.len()
+    let parsed = parse_plugin_quiet(path)
+    let (by_fid, masters): (Map<u32, Vec<str>>, Vec<str>) = match parsed {
+        .Some(pr) => {
+            let (ids, localized) = companion_en_ids(path)
+            (info_map_texts(pr.1, ids, localized), plugin_masters(pr.0))
+        }
+        .None => (Map.new<u32, Vec<str>>(), []),
+    }
+    let low24 = low24_index(by_fid)
+    cache_paths.push(path.clone())
+    cache_texts.push(PluginTexts { by_fid, low24, masters })
+    idx
+}
+
+/// Expand the dependency chain of one folder plugin: the plugin itself first,
+/// then its MAST masters, transitively — xEdit reads a plugin together with its
+/// dependencies. Every path is expanded once per chain (cycle-safe).
+fn build_chain(root_path: str, game: Option<str>, mut cache_paths: Vec<str>, mut cache_texts: Vec<PluginTexts>) -> Vec<u64> needs { std.sys.Fs } {
+    let chain: Vec<u64> = []
+    let seen: Vec<str> = []
+    let queue: Vec<str> = []
+    queue.push(root_path.clone())
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let p = queue[qi].clone()
+        qi += 1
+        if seen.contains(p) {
+            continue
+        }
+        seen.push(p.clone())
+        let idx = cache_index_for(p, mut cache_paths, mut cache_texts)
+        chain.push(idx)
+        let mcount = cache_texts[idx].masters.len()
+        let mi: u64 = 0
+        while mi < mcount {
+            let m = cache_texts[idx].masters[mi].clone()
+            mi += 1
+            match master_file(m, p, game) {
+                .Some(path) => queue.push(path),
+                .None => {}
+            }
+        }
+    }
+    chain
+}
+
+/// Build the inventory: scan audio, build one dependency chain per voice folder
+/// (plugin + its MAST masters, xEdit-style), map every file to its INFO response
+/// text, and check ES coverage when es_dir is given. A folder whose plugin cannot
+/// be found or parsed yields unmapped rows.
+pub fn build_inventory(root: str, game: Option<str>, plugin_esp: Option<str>, es_dir: Option<str>) -> DubInventory needs { std.sys.Fs } {
+    let scanned = scan_voice_audio(root)
+    let audios = scanned.0
+    let skipped = scanned.1
+    let total = audios.len()
+    // Pass 1: one dependency chain per voice folder that has audio (each plugin
+    // is parsed once, shared across folders through the cache).
+    let folders: Vec<str> = []
+    for a in audios {
+        if !folders.contains(a.plugin_dir) {
+            folders.push(a.plugin_dir.clone())
+        }
+    }
+    let cache_paths: Vec<str> = []
+    let cache_texts: Vec<PluginTexts> = []
+    let folder_chains: Vec<Vec<u64>> = []
+    for fd in folders {
+        let pf = plugin_file_for(fd, root, game, plugin_esp)
+        let chain: Vec<u64> = match pf {
+            .None => [],
+            .Some(p) => build_chain(p, game, mut cache_paths, mut cache_texts),
+        }
+        folder_chains.push(chain)
+    }
+    // Pass 2: rows in scan order, with summary counters.
+    let rows: Vec<DubRow> = []
+    let mapped: u64 = 0
+    let unmapped: u64 = 0
+    let with_text: u64 = 0
+    let es_yes: u64 = 0
+    let es_no: u64 = 0
+    for a in audios {
+        let ci: u64 = 0
+        while ci < folders.len() {
+            if folders[ci] == a.plugin_dir {
+                break
+            }
+            ci += 1
+        }
+        let chain = folder_chains[ci]
+        let text = ""
+        let is_mapped = false
+        match resolve_chain(chain, cache_texts, a.fid) {
+            .Some(hit) => {
+                is_mapped = true
+                let t = cache_texts[chain[hit.0]]
+                match t.by_fid.lookup(hit.1) {
+                    .Some(tx) => {
+                        let ri = a.resp - 1
+                        if ri < tx.len() {
+                            text = tx[ri].clone()
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        if is_mapped {
+            mapped += 1
+            if !text.is_empty() {
+                with_text += 1
+            }
+        } else {
+            unmapped += 1
+        }
+        let es = match es_dir {
+            .Some(ed) => {
+                if es_coverage(a, ed) {
+                    es_yes += 1
+                    "yes"
+                } else {
+                    es_no += 1
+                    "no"
+                }
+            }
+            .None => "",
+        }
+        let audio_rel = std.path.join(std.path.join(a.plugin_dir, a.voice_type), a.file_name)
+        rows.push(DubRow {
+            plugin: a.plugin_dir.clone(),
+            voice_type: a.voice_type.clone(),
+            fid: hex8(a.fid),
+            resp: std.text.show(a.resp),
+            text,
+            audio: audio_rel,
+            es,
+        })
+    }
+    DubInventory { rows, total, mapped, unmapped, with_text, es_yes, es_no, skipped }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "parse_hex8 validates length and characters" {
+    assert parse_hex8("00010dcd") == .Some(0x00010dcd)
+    assert parse_hex8("00010DCD") == .Some(0x00010dcd)
+    assert parse_hex8("00010dc").is_none()
+    assert parse_hex8("00010dcdx").is_none()
+    assert parse_hex8("zzzzzzzz").is_none()
+}
+
+test "parse_voice_name handles both filename shapes" {
+    match parse_voice_name("dlc1dialog__00010dcd_1.fuz") {
+        .Some(pair) => {
+            assert pair.0 == 0x00010dcd
+            assert pair.1 == 1
+        }
+        .None => assert false,
+    }
+    match parse_voice_name("dialoguefo_dialoguefollowe_000036c9_1.XWM") {
+        .Some(pair) => {
+            assert pair.0 == 0x000036c9
+            assert pair.1 == 1
+        }
+        .None => assert false,
+    }
+    match parse_voice_name("dlc1ld_arkngthamz__00004cf9_2.fuz") {
+        .Some(pair) => assert pair.1 == 2,
+        .None => assert false,
+    }
+    match parse_voice_name("dialogueloreiusfarm__00007787_1.wav") {
+        .Some(pair) => {
+            assert pair.0 == 0x00007787
+            assert pair.1 == 1
+        }
+        .None => assert false,
+    }
+    assert parse_voice_name("notaudio.txt").is_none()
+    assert parse_voice_name("quest_topic_zzzzzzzz_1.fuz").is_none()
+    assert parse_voice_name("quest_topic_00002f9a_0.fuz").is_none()
+    assert parse_voice_name("short_00002f9a.fuz").is_none()
+    assert parse_voice_name("relationshipmarriagefin__00002f47_1 (2).fuz").is_none()
+}
+
+test "info_map_texts resolves string IDs when localized and inline text otherwise" {
+    // localized plugin: NAM1 payloads are 4-byte string IDs resolved via the EN table
+    let recs: Vec<Record> = []
+    let d0: Vec<u8> = [0x2e, 0x11, 0, 0]
+    let d1: Vec<u8> = [0xff, 0, 0, 0]
+    let subs_a: Vec<Sub> = []
+    subs_a.push(Sub { st: "NAM1", data: d0 })
+    subs_a.push(Sub { st: "NAM1", data: d1 })
+    recs.push(Record { sig: "INFO", flags: 0, fid: 0x02002f9a, subs: subs_a })
+    let ids = Map.new<u32, str>()
+    ids.insert(0x112e, "I knew I heard something!")
+    let m_loc = info_map_texts(recs, ids, true)
+    match m_loc.lookup(0x02002f9a) {
+        .Some(tx) => {
+            assert tx.len() == 2
+            assert tx[0] == "I knew I heard something!"
+            assert tx[1] == ""
+        }
+        .None => assert false,
+    }
+    // non-localized: inline NAM1 decodes directly, even a 4-byte text like "Hola"
+    let recs2: Vec<Record> = []
+    let subs_b: Vec<Sub> = []
+    subs_b.push(Sub { st: "NAM1", data: std.bytes.of_str("Hola\x00") })
+    subs_b.push(Sub { st: "EDID", data: std.bytes.of_str("ignored\x00") })
+    recs2.push(Record { sig: "INFO", flags: 0, fid: 0x00000001, subs: subs_b })
+    let m_inline = info_map_texts(recs2, Map.new<u32, str>(), false)
+    match m_inline.lookup(0x00000001) {
+        .Some(tx) => {
+            assert tx.len() == 1
+            assert tx[0] == "Hola"
+        }
+        .None => assert false,
+    }
+}
+
+test "resolve_chain walks own plugin first, then masters" {
+    let subs0: Vec<Sub> = []
+    subs0.push(Sub { st: "NAM1", data: std.bytes.of_str("edited\x00") })
+    let recs0: Vec<Record> = []
+    recs0.push(Record { sig: "INFO", flags: 0, fid: 0x02002f9a, subs: subs0 })
+    let by0 = info_map_texts(recs0, Map.new<u32, str>(), false)
+    let subs1: Vec<Sub> = []
+    subs1.push(Sub { st: "NAM1", data: std.bytes.of_str("vanilla\x00") })
+    let recs1: Vec<Record> = []
+    recs1.push(Record { sig: "INFO", flags: 0, fid: 0x00012345, subs: subs1 })
+    let by1 = info_map_texts(recs1, Map.new<u32, str>(), false)
+    let texts: Vec<PluginTexts> = []
+    texts.push(PluginTexts { by_fid: by0, low24: low24_index(by0), masters: [] })
+    texts.push(PluginTexts { by_fid: by1, low24: low24_index(by1), masters: [] })
+    let chain: Vec<u64> = [0, 1]
+    // low-24 hit inside the own plugin (Dawnguard edit for an index-00 audio file)
+    match resolve_chain(chain, texts, 0x00002f9a) {
+        .Some(hit) => {
+            assert hit.0 == 0
+            assert hit.1 == 0x02002f9a
+        }
+        .None => assert false,
+    }
+    // exact hit in the master step
+    match resolve_chain(chain, texts, 0x00012345) {
+        .Some(hit) => {
+            assert hit.0 == 1
+            assert hit.1 == 0x00012345
+        }
+        .None => assert false,
+    }
+    assert resolve_chain(chain, texts, 0x00099999).is_none()
+}
+
+test "inventory_to_tsv keeps the column count with escaped text" {
+    let rows: Vec<DubRow> = []
+    rows.push(DubRow { plugin: "p", voice_type: "v", fid: "00002f9a", resp: "1", text: "con\tTAB y\nsalto", audio: "p/v/f.fuz", es: "yes" })
+    let t = inventory_to_tsv(rows)
+    assert t.starts_with("plugin\tvoice_type\tfid\tresp\ttext\taudio\tes\n")
+    let line = t.split("\n")[1]
+    assert line.split("\t").len() == 7
+}
+
+test "inventory_summary reports counters and voice types" {
+    let rows: Vec<DubRow> = []
+    rows.push(DubRow { plugin: "p", voice_type: "femalecommander", fid: "a", resp: "1", text: "", audio: "x", es: "yes" })
+    rows.push(DubRow { plugin: "p", voice_type: "femalecommander", fid: "b", resp: "1", text: "", audio: "y", es: "no" })
+    let inv = DubInventory { rows, total: 2, mapped: 1, unmapped: 1, with_text: 0, es_yes: 1, es_no: 1, skipped: 3 }
+    let s = inventory_summary(inv)
+    assert s.contains("total=2")
+    assert s.contains("mapped=1")
+    assert s.contains("es_yes=1")
+    assert s.contains("skipped=3")
+    assert s.contains("femalecommander")
+}
+
+test "path_basename handles both separators" {
+    assert path_basename("C:\\a\\b\\c.fuz") == "c.fuz"
+    assert path_basename("a/b/c.fuz") == "c.fuz"
+    assert path_basename("solo") == "solo"
+}
+
+test "build_inventory maps a synthetic plugin through scan, chain and text" {
+    provide { std.sys.MemFs } {
+        // synthetic non-localized ESP: TES4 (HEDR) + one INFO with an inline NAM1.
+        // The SSE record header is 24 bytes: sig, dsize, flags, fid + 8 ignored.
+        let esp = std.bytes.Bytes.new()
+        esp.push_str("TES4")
+        esp.push_u32_le(18)
+        esp.push_u32_le(1)
+        esp.push_u32_le(0)
+        esp.push_u32_le(1)
+        esp.push_u32_le(0)
+        esp.push_str("HEDR")
+        esp.push_u16_le(12)
+        let hi: u64 = 0
+        while hi < 12 {
+            esp.push_byte(0)
+            hi += 1
+        }
+        esp.push_str("INFO")
+        esp.push_u32_le(11)
+        esp.push_u32_le(0)
+        esp.push_u32_le(0x00002f9a)
+        esp.push_u32_le(0)
+        esp.push_u32_le(0)
+        esp.push_str("NAM1")
+        esp.push_u16_le(5)
+        esp.push_str("Hola\x00")
+        let esp_bytes = std.bytes.Bytes.into_vec(esp)
+        let written: bool = try {
+            std.sys.Fs.make_dir_all("/mod/sound/voice/testmod.esp/testvoice")?
+            std.sys.Fs.write("/mod/testmod.esp", esp_bytes)?
+            std.sys.Fs.write("/mod/sound/voice/testmod.esp/testvoice/dialogue__00002f9a_1.fuz", std.bytes.of_str("x"))?
+            std.sys.Fs.write("/mod/sound/voice/testmod.esp/testvoice/badname (2).fuz", std.bytes.of_str("x"))?
+            std.sys.Fs.write("/mod/sound/voice/testmod.esp/testvoice/notes.txt", std.bytes.of_str("x"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert written
+        let inv = build_inventory("/mod", .None, .None, .None)
+        assert inv.total == 1
+        assert inv.skipped == 1
+        assert inv.mapped == 1
+        assert inv.with_text == 1
+        assert inv.rows[0].text == "Hola"
+    }
+}

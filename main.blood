@@ -9,7 +9,7 @@ fn err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-const VALUE_FLAGS: [str; 29] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide", "--asr", "--tts", "--clone", "--voice", "--ref"]
+const VALUE_FLAGS: [str; 31] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide", "--asr", "--tts", "--clone", "--voice", "--ref", "--es-voices", "--plugin-esp"]
 
 fn has_flag(args: Vec<str>, name: str) -> bool {
     for a in args {
@@ -87,6 +87,9 @@ fn usage() needs { std.sys.Stdio } {
     out("  tts --text <t> --out <file> [--tts NAME] [--voice v] [--ref clip] [--lang es]\n")
     out("                                               synthesize audio with the configured TTS engine\n")
     out("  clone --ref <audio> [--name n] [--clone NAME]   commercial voice cloning; prints voice_id\n")
+    out("  dub inventory <mod-dir|plugin.esp> [--game <Data dir>] [--plugin-esp <path>]\n")
+    out("            [--es-voices <dir>] [--out inv.tsv]\n")
+    out("                                               map a mod's voice files to INFO responses (dubbing v1)\n")
     out("  translate --lines <l.tsv> [-o out.tsv] [--glossary glossary.tsv] [--bridge URL]\n")
     out("            [--model NAME] [--chat NAME] [--limit N] [--no-llm] [--max-chunk N]\n")
     out("            [--d1 URL] [--decide NAME] [--d1-min-conf 0.55] [--no-d1]\n")
@@ -704,6 +707,69 @@ fn resolve_decide_engine(args: Vec<str>) -> Option<EngineProfile> needs { std.sy
     }
 }
 
+fn cmd_dub(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let pos = positionals(args)
+    if pos.len() < 1 {
+        err("dub: need a stage: inventory <mod-dir|plugin.esp> [...]\n")
+        return 1
+    }
+    let stage = pos[0]
+    if stage != "inventory" {
+        err("dub $stage: not implemented yet\n")
+        return 1
+    }
+    cmd_dub_inventory(args)
+}
+
+fn cmd_dub_inventory(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let pos = positionals(args)
+    if pos.len() < 2 {
+        err("dub inventory: need <mod-dir|plugin.esp>\n")
+        return 1
+    }
+    let target = pos[1]
+    let lower = std.text.ascii_lower_str(target)
+    let is_plugin = lower.ends_with(".esp") || lower.ends_with(".esm") || lower.ends_with(".esl")
+    let root = if is_plugin {
+        let parent: Option<str> = try { .Some(std.path.parent(target)?) } catch { std.NotFound { .. } => .None }
+        match parent {
+            .Some(p) => p,
+            .None => {
+                err("dub inventory: cannot resolve the directory of $target\n")
+                return 1
+            }
+        }
+    } else {
+        target.clone()
+    }
+    let plugin_esp = if is_plugin {
+        let q: Option<str> = .Some(target.clone())
+        q
+    } else {
+        arg_val(args, "--plugin-esp")
+    }
+    let game = arg_val(args, "--game")
+    let es_dir = arg_val(args, "--es-voices")
+    let outp = arg_val(args, "--out") ?? ""
+    let inv = build_inventory(root, game, plugin_esp, es_dir)
+    if inv.total == 0 {
+        out("no audio: dubbing not applicable\n")
+        return 0
+    }
+    if !outp.is_empty() {
+        try {
+            std.sys.write_text(outp, inventory_to_tsv(inv.rows))?
+        } catch {
+            std.sys.IoError { .. } => {
+                err("dub inventory: cannot write $outp\n")
+                return 1
+            }
+        }
+    }
+    out(inventory_summary(inv))
+    0
+}
+
 fn cmd_tts(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let text = arg_val(args, "--text") ?? ""
     if text.is_empty() {
@@ -1111,6 +1177,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         cmd_tts(args)
     } else if cmd == "clone" {
         cmd_clone(args)
+    } else if cmd == "dub" {
+        cmd_dub(args)
     } else if cmd == "help" || cmd == "-h" || cmd == "--help" {
         usage()
         0

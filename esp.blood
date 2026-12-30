@@ -278,6 +278,26 @@ pub fn parse_plugin_bytes(data: Vec<u8>) -> (Vec<Sub>, Vec<Record>) fails { std.
     (tes4_subs, recs)
 }
 
+/// Master filenames from a plugin's TES4 MAST subrecords: the dependencies that
+/// must be read together with the plugin (xEdit model). Names are NUL-terminated
+/// in the subrecord; order and duplicates (first wins) are preserved.
+pub fn plugin_masters(tes4_subs: Vec<Sub>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in tes4_subs {
+        if s.st != "MAST" {
+            continue
+        }
+        let name = decode_text(s.data)
+        if name.is_empty() {
+            continue
+        }
+        if !out.contains(name.clone()) {
+            out.push(name)
+        }
+    }
+    out
+}
+
 /// Decompress one plugin record payload: u32 size + zlib stream -> raw subrecords.
 pub fn inflate_record(raw: Vec<u8>) -> Vec<u8> fails { std.Malformed, std.Overflow } {
     if raw.len() < 10 {
@@ -319,6 +339,29 @@ fn load_companion_en_ids(plugin_path: str, mut ids: Map<u32, str>) needs { std.s
             .None => {}
         }
     }
+}
+
+/// EN companion string table (id -> text) of a plugin, plus whether the plugin is
+/// localized (TES4 flag 0x80). Localized plugins (all SSE masters) store text
+/// fields as 4-byte string IDs; the table is discovered next to the plugin
+/// (loose `strings/` folder or any BSA with a `strings/` directory). Best effort:
+/// a missing or broken table yields an empty map instead of failing.
+pub fn companion_en_ids(plugin_path: str) -> (Map<u32, str>, bool) needs { std.sys.Fs } {
+    let localized: bool = try { plugin_is_localized(plugin_path)? } catch { std.sys.IoError { .. } => false }
+    let ids = Map.new<u32, str>()
+    if localized {
+        // best effort: a missing or broken table must not kill the inventory —
+        // the failed load simply yields false and the texts stay empty ("").
+        let _loaded: bool = try {
+            load_companion_en_ids(plugin_path, mut ids)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+            std.Overflow { .. } => false,
+        }
+    }
+    (ids, localized)
 }
 
 pub fn extract_lines(esp_path: str) -> Vec<Line> needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
@@ -635,4 +678,28 @@ test "deflate_record roundtrip through inflate_record" {
     assert raw.len() > payload.len()
     let back = inflate_record(raw)?
     assert back == payload
+}
+
+test "plugin_masters reads MAST names in order and dedups" {
+    let d1: Vec<u8> = std.bytes.of_str("Skyrim.esm")
+    d1.push(0)
+    let d2: Vec<u8> = std.bytes.of_str("Update.esm")
+    d2.push(0)
+    let subs: Vec<Sub> = []
+    subs.push(Sub { st: "HEDR", data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] })
+    subs.push(Sub { st: "MAST", data: d1.clone() })
+    subs.push(Sub { st: "MAST", data: d2 })
+    subs.push(Sub { st: "MAST", data: d1 })
+    let names = plugin_masters(subs)
+    assert names.len() == 2
+    assert names[0] == "Skyrim.esm"
+    assert names[1] == "Update.esm"
+}
+
+test "companion_en_ids of a missing plugin is empty and not localized" {
+    provide { std.sys.Host } {
+        let (ids, localized) = companion_en_ids("no_such_plugin.esp")
+        assert localized == false
+        assert ids.len() == 0
+    }
 }
