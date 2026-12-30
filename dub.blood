@@ -519,6 +519,67 @@ pub fn build_inventory(root: str, game: Option<str>, plugin_esp: Option<str>, es
 }
 
 // ---------------------------------------------------------------------------
+// FUZ decode (T8)
+// ---------------------------------------------------------------------------
+
+/// Parsed .fuz voice file: FUZE magic + u32 version + u32 lip size + lip bytes + xwm payload.
+pub struct FuzAudio {
+    ver: u32,
+    lip_size: u64,
+    xwm: Vec<u8>,
+}
+
+/// Parse a .fuz payload: None when the magic does not match, the 12-byte header
+/// is truncated, or the lip size runs past the end of the file.
+pub fn parse_fuz(data: [u8]) -> Option<FuzAudio> {
+    if data.len() < 12 {
+        return .None
+    }
+    if data[0] != 0x46 || data[1] != 0x55 || data[2] != 0x5A || data[3] != 0x45 {
+        return .None
+    }
+    let ver = u32_at(data, 4)
+    let lip_size = u32_at(data, 8).to_u64()
+    let xwm_off = 12 + lip_size
+    if xwm_off > data.len() {
+        return .None
+    }
+    .Some(FuzAudio { ver, lip_size, xwm: data[xwm_off..].to_vec() })
+}
+
+/// Decode an xWMA payload to WAV with an external decoder (ffmpeg by default):
+/// the xwm travels through a temp file next to the output (ffmpeg needs a
+/// seekable input) which is removed afterwards. False when the temp cannot be
+/// written or the decoder fails; on success the WAV is at out_wav.
+pub fn xwm_to_wav(xwm: Vec<u8>, out_wav: str, ffmpeg: str, timeout_s: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let tmp = "${out_wav}.xwm.tmp"
+    let wrote: bool = try {
+        std.sys.Fs.write(tmp, xwm)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        return false
+    }
+    let cmd = std.sys.command(ffmpeg)
+    cmd.timeout_ns = timeout_s * 1000000000
+    cmd.args.push("-hide_banner")
+    cmd.args.push("-y")
+    cmd.args.push("-i")
+    cmd.args.push(tmp.clone())
+    cmd.args.push(out_wav.clone())
+    let ok: bool = try {
+        let outp = std.sys.Process.run_status(cmd)?
+        match outp.status { .Code { code } => code == 0, _ => false }
+    } catch { std.sys.IoError { .. } => false }
+    // best effort: the temp is small and the decode result does not depend on it
+    let _removed: bool = try {
+        std.sys.Fs.remove(tmp)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -659,6 +720,34 @@ test "path_basename handles both separators" {
     assert path_basename("C:\\a\\b\\c.fuz") == "c.fuz"
     assert path_basename("a/b/c.fuz") == "c.fuz"
     assert path_basename("solo") == "solo"
+}
+
+test "parse_fuz splits the FUZE header from the xwm payload" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("FUZE")
+    b.push_u32_le(1)
+    b.push_u32_le(4)
+    b.push_bytes(std.bytes.of_str("lip!"))
+    b.push_bytes(std.bytes.of_str("RIFF0000WAVEdata"))
+    let raw = std.bytes.Bytes.into_vec(b)
+    match parse_fuz(raw) {
+        .Some(f) => {
+            assert f.ver == 1
+            assert f.lip_size == 4
+            assert f.xwm.len() == 16
+            assert f.xwm[0] == 82
+        }
+        .None => assert false,
+    }
+    assert parse_fuz(std.bytes.of_str("XXXXXXXXXXXX")).is_none()
+    assert parse_fuz(std.bytes.of_str("FUZE")).is_none()
+    let b2 = std.bytes.Bytes.new()
+    b2.push_str("FUZE")
+    b2.push_u32_le(1)
+    b2.push_u32_le(100)
+    b2.push_bytes(std.bytes.of_str("short"))
+    let raw2 = std.bytes.Bytes.into_vec(b2)
+    assert parse_fuz(raw2).is_none()
 }
 
 test "build_inventory maps a synthetic plugin through scan, chain and text" {
