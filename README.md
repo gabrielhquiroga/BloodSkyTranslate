@@ -1,11 +1,16 @@
 ﻿# BloodSkyTranslate (`skytr`)
 
-Herramienta de linea de comandos para traducir mods de Skyrim SE/Anniversary (ESP/ESM/ESL) del ingles al espanol: extrae los textos, los traduce con glosario oficial + modelo de decisiones + LLM local, parchea el plugin sin pasar por EET y verifica que la estructura quede intacta.
+Herramienta de linea de comandos para traducir mods de Skyrim SE/Anniversary (ESP/ESM/ESL) del ingles al espanol: extrae los textos, los traduce con glosario oficial + modelo de decisiones + LLM local, parchea el plugin sin pasar por EET y verifica que la estructura quede intacta. Desde v0.5.0 incluye una capa de motores configurable (`engines.json`: chat, decisiones, ASR, TTS y clonacion por perfiles) y un modulo de **dubbing** para mods con audio propio (inventario, alineacion ASR, sintetizacion ES con clon y control de duracion, empaquetado FUZ listo como mod MO2).
 
 Escrita en **Blood** (`anomalyco/blood`, probada con v0.0.28). Reemplaza al camino Python/EET para el parcheo de ESP; los scripts viejos de `E:\projects\scripts\` (`patch_esp_text.py`, `verify_esp_translation.py`, `translate_es_llm.py`, `basalt-ollama-bridge.py`) quedan como referencia y para flujos historicos.
 
 ## Estado
 
+- `v0.5.0` — capa de motores + modulo de dubbing:
+  - `engines.json` con perfiles por capability (chat / decide / asr / tts / clone): adapters de protocolo estandar (`ollama_chat`, `openai_chat`, `anthropic_chat`, `systemone_decide`, `openai_asr`, `whisper_local`, `elevenlabs_asr`, `deepgram_asr`, `openai_tts`, `elevenlabs_tts`, `cartesia_tts`, `tts_process`, `elevenlabs_clone`); la key vive solo como nombre de variable de entorno (`api_key_env`), nunca en el archivo ni en argv; resolucion flag > `defaults.<cap>` > default interno; sin config el comportamiento es identico a v0.4.0;
+  - transporte HTTP centralizado en `http.blood` (curl con archivo `-K` temporal para que las keys no pasen por argv, multipart, subida/descarga binaria);
+  - modulo de dubbing `skytr dub` (mods con audio propio; nunca toca el juego vanilla): `inventory` (mapeo audio<->INFO con cadena de dependencias estilo xEdit y texto resuelto via tablas companion EN), `decode` (FUZ/XWM->WAV con ffmpeg), `align` (transcripcion ASR + cotejo con el texto INFO), `voice` (sintesis ES con referencia por voice type y control de duracion via `atempo`, +/-20% por defecto), `package` (WAV->XWM con encoder externo + cabecera FUZE en Blood, arbol `sound/voice/<plugin>/<voicetype>` listo como mod MO2) y `run` (orquestador reanudable que saltea lineas ya cubiertas por audio ES oficial);
+  - 106 tests nativos; verificacion con herramientas reales (pack ES de USSEP con 5204 archivos, puente LLM en vivo, `xWMAEncode.exe`) sin usar la GPU.
 - `v0.4.0` — mejoras de calidad + plugins localizados:
   - prompts estrictos estilo EET (`QUERY`/`QUERY_HTML`): etiquetas y marcadores tal cual, sin puntuacion/espacios/comillas extra, mismo numero de lineas, sin bloques de codigo;
   - QA nueva en `chunk.blood`: mismatch de cantidad de lineas (el modelo no puede fusionar ni partir lineas);
@@ -37,9 +42,15 @@ Escrita en **Blood** (`anomalyco/blood`, probada con v0.0.28). Reemplaza al cami
 | `lz4.blood` | Decodificador LZ4 frame + block (formato de los BSA v105 comprimidos: `u32 tamano_original` + frame LZ4; el `size` del record es el tamano almacenado). |
 | `strings.blood` | Parser y serializador de `.strings` (zstring) y `.dlstrings`/`.ilstrings` (u32 len + bytes) (`parse_strings_table`/`write_strings_table`), emparejamiento EN/ES por ID, glosario oficial desde BSA/carpeta, lectura de tablas companion (`companion_table_rows`), y descubrimiento de tablas junto a un plugin (BSA con cualquier sufijo + carpeta `strings` suelta) y flag `Localized` del TES4. |
 | `glossary.blood` | Conversion del JSON historico (`skyrim-glossary.json`) a TSV deduplicado y lookup insensible a mayusculas/espacios. |
-| `decide.blood` | Cliente del modelo de decisiones d1-2B (`/v1/systemone`): pregunta `action` (translate / keep / identifier / already_spanish / gibberish) y `kind` (dialogue / interface / name / book / identifier / none). |
+| `decide.blood` | Modelo de decisiones: cliente d1-2B nativo (`/v1/systemone`) y cualquier adapter de chat como decide (prompt de una sola pregunta JSON, parseo tolerante): `action` (translate / keep / identifier / already_spanish / gibberish) y `kind` (dialogue / interface / name / book / identifier / none). |
+| `http.blood` | Transporte HTTP generico (`curl.exe`): POST JSON con headers extra (archivo `-K` temporal en `%TEMP%` para que la API key no aparezca en argv), multipart, subida binaria y descarga binaria; armado de URL con/sin ruta de endpoint y extractores JSON por protocolo. |
+| `engines.blood` | Config de motores `engines.json`: perfiles (`name`, `adapter`, `url`, `model`, `api_key_env`, `voice`, `command`, `args`), mapeo adapter->capability, resolucion flag > `defaults.<cap>` > interno con los legacy `--bridge`/`--model`/`--d1` como override directo; nunca guarda keys. |
+| `chat.blood` | Adapters de chat: `ollama_chat` (`/api/chat`), `openai_chat` (`/chat/completions`), `anthropic_chat` (`/v1/messages`); warning unico por engine si falta la key. |
+| `asr.blood` | Adapters de ASR: `openai_asr`/`elevenlabs_asr` (multipart), `deepgram_asr` (binario), `whisper_local` (proceso del usuario con plantilla `{input}/{output}/{lang}`). |
+| `tts.blood` | Adapters de TTS/clon: `openai_tts`, `elevenlabs_tts`, `cartesia_tts` (binario a archivo), `tts_process` (proceso del usuario con plantilla `{text}/{out}/{ref}/{lang}`; la entrada exacta `{ref}` se descarta sin clip), `elevenlabs_clone` (multipart, devuelve `voice_id`). |
+| `dub.blood` | Modulo de dubbing: inventario (scan + cadena MAST estilo xEdit + resolucion de texto INFO), FUZ (`parse_fuz`/`build_fuz`), decodificacion XWM (ffmpeg), alineacion ASR, voz ES (referencia por voice type + `atempo`), empaquetado (encoder externo + cabecera FUZE) y traduccion por linea con presupuesto de duracion. |
 | `chunk.blood` | Chunking lossless (corta por linea/fin de oracion, y por tags/palabras si un atomo excede el limite) + QA: tags `<...>`, `[pagebreak]`, llaves, placeholders `%s/%d/%.1f`, cantidad de lineas, ratio de longitud, `U+FFFD`, y recorte de `</p>` de mas. |
-| `bridge.blood` | Cliente HTTP generico (`curl.exe`) + cliente del puente Ollama-compatible (`POST /api/chat`); prompts `QUERY`/`QUERY_HTML` estrictos estilo EET: tool `buscar_termino`, etiquetas/marcadores intactos en orden y cantidad, misma cantidad de lineas, sin puntuacion/comillas/espacios extra, solo la traduccion. |
+| `bridge.blood` | Cliente del puente Ollama-compatible (`POST /api/chat`) reusando el transporte de `http.blood`; prompts `QUERY`/`QUERY_HTML` estrictos estilo EET: tool `buscar_termino`, etiquetas/marcadores intactos en orden y cantidad, misma cantidad de lineas, sin puntuacion/comillas/espacios extra, solo la traduccion. |
 | `pipeline.blood` | Traduce cada linea `todo`: filtro de codigo protegido (`code`) -> glosario exacto -> filtro d1 -> LLM con chunking, QA y hasta 3 reintentos por chunk. Guarda progreso cada 25 lineas y al final. |
 | `main.blood` | CLI (`skytr`). |
 
@@ -71,6 +82,81 @@ C:\dev\llama.cpp\llama-server.exe -m C:\dev\cache\models\d1-2b-gguf\d1-2B-Q8_0.g
   -c 8192 -ngl 99 -t 6 --host 127.0.0.1 --port 8084
 ```
 
+## Motores (`engines.json`)
+
+Toda la inferencia (chat, decisiones, ASR, TTS y clonacion) se elige por perfiles: ningun proveedor esta hardcodeado, cualquier API de terceros con protocolo estandar funciona. Config: `--engines <path>` o `engines.json` en el cwd; si no existe, rigen los defaults internos (comportamiento identico a v0.4.0).
+
+```json
+{
+  "engines": [
+    { "name": "ollama", "adapter": "ollama_chat", "url": "http://127.0.0.1:11435", "model": "qwen4-basalt" },
+    { "name": "openai", "adapter": "openai_chat", "url": "https://api.openai.com/v1", "model": "gpt-4.1-mini", "api_key_env": "OPENAI_API_KEY" },
+    { "name": "d1", "adapter": "systemone_decide", "url": "http://127.0.0.1:8084" },
+    { "name": "whisper-local", "adapter": "whisper_local", "command": "whisper-wrapper.cmd", "args": ["{input}", "{output}", "{lang}"] },
+    { "name": "openai-tts", "adapter": "openai_tts", "url": "https://api.openai.com/v1", "model": "gpt-4o-mini-tts", "voice": "alloy", "api_key_env": "OPENAI_API_KEY" },
+    { "name": "local-clone-tts", "adapter": "tts_process", "command": "run_tts.ps1", "args": ["--text", "{text}", "--out", "{out}", "--ref", "{ref}", "--lang", "{lang}"] }
+  ],
+  "defaults": { "chat": "ollama", "decide": "d1", "tts": "local-clone-tts" }
+}
+```
+
+Adapters por capability:
+
+| Capability | Adapters |
+|---|---|
+| chat | `ollama_chat`, `openai_chat`, `anthropic_chat` |
+| decide | `systemone_decide` (d1-2B nativo) o cualquier adapter de chat |
+| asr | `openai_asr`, `elevenlabs_asr`, `deepgram_asr`, `whisper_local` |
+| tts | `openai_tts`, `elevenlabs_tts`, `cartesia_tts`, `tts_process` |
+| clone | `elevenlabs_clone` |
+
+- `url` es la URL base del servidor; el adapter agrega la ruta del endpoint (si la URL ya termina en esa ruta, no la duplica).
+- Las keys solo se guardan como **nombre** de variable de entorno (`api_key_env`); el archivo nunca contiene la key y esta no aparece en argv (los headers de curl van por un archivo `-K` temporal en `%TEMP%`). Si la variable falta o esta vacia: un warning y se continua (chat/decide) o error claro (asr/tts).
+- Resolucion por capability: flag CLI (`--chat`, `--decide`, `--asr`, `--tts`, `--clone`) > `defaults.<cap>` > default interno. Los flags legacy `--bridge`/`--model`/`--d1` son override directo y mandan sobre todo.
+- `engines.example.json` en la raiz del repo: 13 perfiles de ejemplo que cubren todas las capabilities.
+- `skytr engines list` muestra perfiles y defaults (nunca keys); `skytr engines test <name>` hace una llamada minima de diagnostico.
+
+### Wrappers de proceso local (`whisper_local` / `tts_process`)
+
+El contrato de `{output}`/`{out}` es **el archivo exacto que la herramienta escribe**. `transcribir.py` (faster-whisper) escribe `<salida>/<stem>.txt` y manda ruido de estado a stdout, asi que necesita un wrapper que deje la transcripcion en la ruta exacta de `{output}`. Ejemplo `whisper-wrapper.cmd`:
+
+```batch
+@echo off
+rem %1 = wav de entrada, %2 = ruta exacta de salida, %3 = idioma
+setlocal
+set "WD=%TEMP%\skytr_whisper_%RANDOM%"
+mkdir "%WD%"
+C:\dev\whisper\.venv\Scripts\python.exe C:\dev\whisper\transcribir.py "%~1" --salida "%WD%" --idioma %3 --motor large-v3-turbo >nul 2>&1
+for %%F in ("%WD%\*.txt") do copy /y "%%F" "%~2" >nul
+rmdir /s /q "%WD%"
+exit /b %ERRORLEVEL%
+```
+
+Igual patron para TTS/clon local (`tts_process`): el script del usuario recibe `{text}`, `{out}`, `{ref}` y `{lang}` y escribe el audio en `{out}`. Ojo: si la plantilla lleva `--ref` y `{ref}` como entradas separadas y no hay clip de referencia, la entrada `{ref}` se descarta pero el literal `--ref` queda colgando: el wrapper debe tolerarlo (o usar la forma `--ref={ref}` segun su parser).
+
+## Dubbing (mods con audio propio)
+
+Modulo de doblaje: traduccion de voz para mods que tienen su propio audio (el dialogo vanilla ya trae doblaje ES oficial). **Nunca toca el juego vanilla**: lee el mod y escribe en `<out-dir>`. Cada etapa deja un artefacto durable y es reanudable (omite lo ya hecho):
+
+| Etapa | Comando | Artefacto |
+|---|---|---|
+| Inventario | `skytr dub inventory <mod-dir\|plugin.esp> [--game] [--plugin-esp] [--es-voices] [--out inv.tsv]` | TSV: plugin, voice_type, fid, resp, texto INFO, audio, cobertura ES |
+| Decode | `skytr dub decode <file.fuz\|xwm\|wav> --out <file.wav> [--ffmpeg]` | WAV 16-bit PCM mono 44.1 kHz |
+| Alineacion | `skytr dub align <inv.tsv> --mod-dir <dir> [--asr] [--lang] [--limit] [--out aligned.tsv]` | Estado por linea: `ok`/`mismatch`/`empty`/`error`/`skip` |
+| Voz | `skytr dub voice <inv.tsv> --es-texts <tsv> --mod-dir <dir> --es-voices <dir> --out-dir <dir> [--tts] [--voice] [--max-dev 20] [--limit] [--out rows.tsv]` | Wavs ES por linea |
+| Paquete | `skytr dub package <wav-dir> --out-dir <dir> --xwm-tool <path> [--limit]` | `sound/voice/<plugin>/<voicetype>/<name>.fuz` listo como mod MO2 |
+| Run | `skytr dub run --mod-dir <dir> --out-dir <work> [...]` | Todo lo anterior en secuencia |
+
+Detalles:
+
+- **Inventario**: lee audio suelto bajo `sound\voice\` (v1; los BSA de voz quedan para despues) y resuelve el texto de cada `INFO` con cadena de dependencias estilo xEdit (plugin propio primero, luego masters transitivos, cycle-safe; los masters localizados resuelven sus string IDs via la tabla companion EN). El FormID matchea por los bits bajos 24 (los exports de audio indexan en `00`). `--es-voices` marca las lineas ya cubiertas por audio ES oficial (`es=yes`).
+- **Decode**: FUZ = `FUZE` + u32 version + u32 lipSize + lip + xWMA; ffmpeg decodifica xWMA nativamente (solo CPU).
+- **Alineacion**: transcribe con el motor ASR y compara contra el texto INFO tras normalizar (minusculas ASCII, sin puntuacion ASCII, espacios colapsados).
+- **Voz**: referencia ES por voice type (primer archivo de audio ordenado bajo `--es-voices/<plugin>/<voicetype>/`), sintesis con el motor TTS/clon pasando la referencia (`{ref}`) y control de duracion contra el original via `ffmpeg atempo` cuando la desviacion supera `--max-dev` (default +/-20%, clamp 50..200).
+- **Paquete**: WAV->XWM con encoder externo (`--xwm-tool`, contrato `<tool> <in.wav> <out.xwm>` — p.ej. `xWMAEncode.exe` de EET; cualquier encoder detras de un wrapper de dos lineas sirve), FUZ armado en Blood (`lipSize=0` en v1; `.lip` despues). El arbol de salida es un mod MO2 drop-in.
+- **Run**: inventario -> alineacion (se omite con warning si no hay motor ASR; `cached` si ya existe `aligned.tsv`) -> traduccion (motor chat por linea, texto ES con presupuesto de duracion ~1.2x palabras, `es.tsv` reanudable, saltea lineas `es=yes`) -> voz -> paquete. Falla temprano si no hay motor TTS. Sin `--es-voices` corre TTS plano (sin referencia).
+- Las dependencias externas salen solo por procesos configurados: `ffmpeg` (`--ffmpeg`), encoder (`--xwm-tool`) y scripts del usuario (`whisper_local`/`tts_process`).
+
 ## Uso
 
 Compilar (PowerShell):
@@ -97,20 +183,32 @@ skytr glossary-build --strings-dir <extracted dir> -o <glossary.tsv>
 skytr strings-extract --game <Skyrim dir|Interface.bsa> --out <dir> [--all]
 skytr strings-find <plugin.esp>                               # flag Localized + tablas/BSAs encontrados junto al plugin
 skytr strings-translate <plugin.esp|dir> --out <dir>          # traduce tablas de strings (plugin localizado o carpeta con tablas extraidas)
-                [--lang spanish] [--glossary g.tsv] [--tsv progress.tsv] [--bridge URL] [--model NAME]
+                [--lang spanish] [--glossary g.tsv] [--tsv progress.tsv] [--bridge URL] [--model NAME] [--chat NAME] [--decide NAME]
                 [--limit N] [--no-llm] [--max-chunk N] [--d1 URL] [--d1-min-conf 0.55] [--no-d1]
 skytr bsa-extract <archive.bsa> <folder/file> --out <path>    # extrae un archivo (BSA comprimido LZ4 incluido)
 skytr glossary <glossary.tsv> <term> [--limit N]
 skytr translate --lines <lines.tsv> [-o out.tsv] [--glossary glossary.tsv] [--bridge URL]
-                [--model NAME] [--limit N] [--no-llm] [--max-chunk N]
+                [--model NAME] [--chat NAME] [--decide NAME] [--limit N] [--no-llm] [--max-chunk N]
                 [--d1 URL] [--d1-min-conf 0.55] [--no-d1]
 skytr patch --original <orig.esp> --lines <l.tsv> --output <out.esp> [--fix-punct]
 skytr verify --original <a.esp> --translated <b.esp> [--show N]
 skytr bridge-test ["texto"] [--bridge URL] [--model M]   # diagnostico del puente LLM
 skytr d1-test ["texto"] [--d1 URL]                       # diagnostico del modelo de decisiones
+skytr engines list|test <name> [--engines path]          # perfiles/config de motores (nunca muestra keys)
+skytr asr <audio> [--asr NAME] [--lang es] [-o out.txt]  # transcripcion con el motor ASR configurado
+skytr tts --text <t> --out <file> [--tts NAME] [--voice v] [--ref clip] [--lang es]
+skytr clone --ref <audio> [--name n] [--clone NAME]      # clonacion comercial; devuelve voice_id
+skytr dub inventory <mod-dir|plugin.esp> [--game] [--plugin-esp] [--es-voices] [--out inv.tsv]
+skytr dub decode <file.fuz|xwm|wav> --out <file.wav> [--ffmpeg PATH]
+skytr dub align <inv.tsv> --mod-dir <dir> [--asr NAME] [--lang L] [--limit N] [--out aligned.tsv]
+skytr dub voice <inv.tsv> --es-texts <tsv> --mod-dir <dir> --es-voices <dir> --out-dir <dir>
+                [--tts NAME] [--voice V] [--lang L] [--max-dev N] [--limit N] [--out rows.tsv] [--ffmpeg PATH]
+skytr dub package <wav-dir> --out-dir <dir> --xwm-tool <path> [--limit N]
+skytr dub run --mod-dir <dir> --out-dir <work> [--es-voices] [--game] [--plugin-esp]
+                [--chat] [--asr] [--tts] [--voice] [--lang] [--ffmpeg] [--xwm-tool] [--max-dev N] [--limit N]
 ```
 
-Defaults: `--bridge http://127.0.0.1:11435/api/chat`, `--model qwen4-basalt`, `--max-chunk 1500`, `--limit 0` (sin limite), `--d1 http://127.0.0.1:8084/v1/systemone`, `--d1-min-conf 0.55`, `--lang spanish`. `--limit` cuenta lineas procesadas; `--no-d1` desactiva el pre-filtro. En `strings-translate`, `--tsv` recibe el progreso (si se omite, un scratch en `%TEMP%`); con un plugin localizado solo se traducen los IDs que el plugin referencia realmente (la tabla de salida incluye todas las entradas EN).
+Defaults: `--bridge http://127.0.0.1:11435/api/chat`, `--model qwen4-basalt`, `--max-chunk 1500`, `--limit 0` (sin limite), `--d1 http://127.0.0.1:8084/v1/systemone`, `--d1-min-conf 0.55`, `--lang spanish`. `--limit` cuenta lineas procesadas; `--no-d1` desactiva el pre-filtro. Sin `engines.json` rigen estos defaults internos (identico a v0.4.0); con perfiles, la resolucion es flag > `defaults.<cap>` > default interno (ver Motores). En `strings-translate`, `--tsv` recibe el progreso (si se omite, un scratch en `%TEMP%`); con un plugin localizado solo se traducen los IDs que el plugin referencia realmente (la tabla de salida incluye todas las entradas EN).
 
 ### Flujo tipico
 
@@ -176,10 +274,10 @@ Limitaciones conocidas:
 
 ```powershell
 blood check
-blood test            # 36 tests nativos (lines, esp, chunk, glossary, bridge, bsa, lz4, strings, decide, protect, strans)
+blood test            # 106 tests nativos (lines, esp, chunk, glossary, bridge, bsa, lz4, strings, decide, protect, strans, http, engines, chat, asr, tts, dub)
 ```
 
-Los tests usan bytes sinteticos (BSA v105 normal y comprimido LZ4, tablas .strings/.dlstrings) y no requieren el puente ni plugins reales. Las pruebas manuales de integracion se hicieron contra USSEP 4.4.0 (19.255 campos, TSV de 7 columnas intacto), `Skyrim.esm` y `Update.esm` (localizados: extraccion con `sid` + `strings-translate` end-to-end con 0 discrepancias de formato), `Skyrim - Interface.bsa`, `Skyrim - Meshes0.bsa` (NIF comprimido extraido OK), `_ResourcePack.bsa` + 74 BSAs de CC, un BSA de companion con sufijo y comprimido, el puente `:11435` (traduccion en vivo) y d1-2B `:8084`.
+Los tests usan bytes sinteticos (BSA v105 normal y comprimido LZ4, tablas .strings/.dlstrings, FUZ/XWM, `engines.json`, MemFs para el scan de audio) y no requieren puentes ni plugins reales. Las pruebas manuales de integracion se hicieron contra USSEP 4.4.0 (19.255 campos, TSV de 7 columnas intacto), `Skyrim.esm` y `Update.esm` (localizados: extraccion con `sid` + `strings-translate` end-to-end con 0 discrepancias de formato), `Skyrim - Interface.bsa`, `Skyrim - Meshes0.bsa` (NIF comprimido extraido OK), `_ResourcePack.bsa` + 74 BSAs de CC, un BSA de companion con sufijo y comprimido, el puente `:11435` (traduccion en vivo) y d1-2B `:8084`. El modulo de dubbing se verifico con herramientas reales sin usar la GPU: inventario sobre el pack ES de USSEP (5204 archivos, 98.2% mapeados con texto), FUZ reales decodificados con ffmpeg, pipeline `dub run` completo (inventario -> alineacion con ASR echo -> traduccion en vivo del puente -> voz con referencia y `atempo` -> empaquetado con `xWMAEncode.exe` + roundtrip de decodificacion) y resume sin repetir trabajo.
 
 ## Empaquetar / distribuir
 
@@ -189,4 +287,4 @@ No hay binario versionado en el repo: se compila con `blood build` (arriba). Par
 
 - El glosario oficial es el mismo; ahora se puede generar directo del juego. El puente LLM es el mismo `basalt-ollama-bridge.py` (`:11435`) sobre Basalt (`:8081`).
 - Diferencias: aca no se usa EET ni XML intermedios; el parcheo es binario directo sobre el ESP, la verificacion compara subrecords por (firma, FormID, tipo, ocurrencia) y el modelo de decisiones filtra lineas antes de gastar tiempo de LLM.
-- Pendiente para futuras versiones: traduccion en paralelo (hoy secuencial), traduccion de scripts `.pex` (tablas de strings de Papyrus, reusando la lista de funciones protegidas) y fuz/audio (siguen por el flujo EET/Python).
+- Pendiente para futuras versiones: traduccion en paralelo (hoy secuencial), traduccion de scripts `.pex` (tablas de strings de Papyrus, reusando la lista de funciones protegidas), BSA de voz en el inventario de dubbing (v1 lee archivos sueltos bajo `sound\voice\`) y `.lip` (v1 empaqueta con `lipSize=0`).
