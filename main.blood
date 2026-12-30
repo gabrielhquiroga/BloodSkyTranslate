@@ -9,7 +9,7 @@ fn err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-const VALUE_FLAGS: [str; 21] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv"]
+const VALUE_FLAGS: [str; 22] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines"]
 
 fn has_flag(args: Vec<str>, name: str) -> bool {
     for a in args {
@@ -82,6 +82,7 @@ fn usage() needs { std.sys.Stdio } {
     out("  bsa-extract <archive.bsa> <folder/file> --out <path>\n")
     out("                                               extract one file from a BSA (LZ4-compressed archives supported)\n")
     out("  glossary <glossary.tsv> <term> [--limit N]    look up an official game term\n")
+    out("  engines list [--engines path]                 show engine profiles and defaults (never shows keys)\n")
     out("  translate --lines <l.tsv> [-o out.tsv] [--glossary glossary.tsv] [--bridge URL]\n")
     out("            [--model NAME] [--limit N] [--no-llm] [--max-chunk N]\n")
     out("            [--d1 URL] [--d1-min-conf 0.55] [--no-d1]\n")
@@ -642,6 +643,41 @@ fn cmd_glossary(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sy
     0
 }
 
+fn cmd_engines(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let pos = positionals(args)
+    let sub = if pos.len() >= 1 { pos[0].clone() } else { "list" }
+    if sub == "test" {
+        err("engines test: arrives with the chat adapters (next work unit)\n")
+        return 1
+    }
+    if sub != "list" {
+        err("unknown engines subcommand: $sub (try: list)\n")
+        return 1
+    }
+    let flag = arg_val(args, "--engines")
+    let path: Option<str> = match flag {
+        .Some(p) => {
+            let q: Option<str> = .Some(p)
+            q
+        }
+        .None => default_engines_path(),
+    }
+    let cfg: Option<EnginesConfig> = match path {
+        .Some(p) => load_engines_config(p),
+        .None => .None,
+    }
+    match path {
+        .Some(p) => {
+            if cfg.is_none() {
+                err("could not load engines config: $p; using internal defaults\n")
+            }
+        }
+        .None => {}
+    }
+    out(format_engines_list(cfg))
+    0
+}
+
 fn cmd_translate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let lpath = arg_val(args, "--lines") ?? ""
     if lpath.is_empty() {
@@ -786,6 +822,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         cmd_glossary(args)
     } else if cmd == "translate" {
         cmd_translate(args)
+    } else if cmd == "engines" {
+        cmd_engines(args)
     } else if cmd == "help" || cmd == "-h" || cmd == "--help" {
         usage()
         0

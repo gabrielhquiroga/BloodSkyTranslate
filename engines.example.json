@@ -1,0 +1,21 @@
+{
+  "engines": [
+    { "name": "ollama", "adapter": "ollama_chat", "url": "http://127.0.0.1:11435", "model": "qwen4-basalt" },
+    { "name": "openai", "adapter": "openai_chat", "url": "https://api.openai.com/v1", "model": "gpt-4.1-mini", "api_key_env": "OPENAI_API_KEY" },
+    { "name": "anthropic", "adapter": "anthropic_chat", "url": "https://api.anthropic.com", "model": "claude-sonnet-4-5", "api_key_env": "ANTHROPIC_API_KEY" },
+    { "name": "d1", "adapter": "systemone_decide", "url": "http://127.0.0.1:8084" },
+    { "name": "openai-asr", "adapter": "openai_asr", "url": "https://api.openai.com/v1", "model": "whisper-1", "api_key_env": "OPENAI_API_KEY" },
+    { "name": "whisper-local", "adapter": "whisper_local", "command": "C:/dev/whisper/.venv/Scripts/python.exe", "args": ["transcribir.py", "{input}", "--salida", "{output}", "--idioma", "{lang}"] },
+    { "name": "elevenlabs-asr", "adapter": "elevenlabs_asr", "url": "https://api.elevenlabs.io", "model": "eleven_turbo_v2", "api_key_env": "ELEVENLABS_API_KEY" },
+    { "name": "deepgram", "adapter": "deepgram_asr", "url": "https://api.deepgram.com", "model": "nova-2", "api_key_env": "DEEPGRAM_API_KEY" },
+    { "name": "openai-tts", "adapter": "openai_tts", "url": "https://api.openai.com/v1", "model": "gpt-4o-mini-tts", "voice": "alloy", "api_key_env": "OPENAI_API_KEY" },
+    { "name": "elevenlabs-tts", "adapter": "elevenlabs_tts", "url": "https://api.elevenlabs.io", "model": "eleven_multilingual_v2", "voice": "VOICE_ID_HERE", "api_key_env": "ELEVENLABS_API_KEY" },
+    { "name": "cartesia", "adapter": "cartesia_tts", "url": "https://api.cartesia.ai", "model": "sonic-2", "voice": "VOICE_ID_HERE", "api_key_env": "CARTESIA_API_KEY" },
+    { "name": "local-clone-tts", "adapter": "tts_process", "command": "C:/dev/qwen3-tts/run_tts.ps1", "args": ["--text", "{text}", "--out", "{out}", "--ref", "{ref}", "--lang", "{lang}"] },
+    { "name": "elevenlabs-clone", "adapter": "elevenlabs_clone", "url": "https://api.elevenlabs.io", "api_key_env": "ELEVENLABS_API_KEY" }
+  ],
+  "defaults": {
+    "chat": "ollama",
+    "decide": "d1"
+  }
+}

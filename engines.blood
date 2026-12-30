@@ -1,0 +1,599 @@
+// Engine profiles: capability-aware selection of chat / decide / ASR / TTS / clone
+// engines from engines.json. Secrets never live here: a profile carries the NAME of
+// an environment variable (api_key_env); the adapter reads its value at call time
+// and treats a missing/empty variable as "no engine" (caller warns once, continues).
+// Resolution order (S1): legacy CLI override > --<capability> flag > defaults.<cap> >
+// internal default. Internal defaults reproduce the v0.4.0 behavior (assumption A2).
+namespace blood_sky_translate
+
+pub struct EngineProfile {
+    name: str,
+    adapter: str,
+    url: Option<str>,
+    model: Option<str>,
+    api_key_env: Option<str>,
+    voice: Option<str>,
+    command: Option<str>,
+    args: Vec<str>,
+}
+
+pub struct EnginesConfig {
+    profiles: Vec<EngineProfile>,
+    defaults: Map<str, str>,
+}
+
+/// Direct CLI overrides (--bridge/--model/--d1) that win over profiles and defaults.
+pub struct LegacyOverrides {
+    bridge: Option<str>,
+    model: Option<str>,
+    d1: Option<str>,
+}
+
+/// Capability an adapter provides. Chat adapters can also serve the decide slot
+/// (S4: anyone without d1 can classify with a chat engine).
+pub fn adapter_capability(adapter: str) -> Option<str> {
+    if adapter == "ollama_chat" || adapter == "openai_chat" || adapter == "anthropic_chat" {
+        .Some("chat")
+    } else if adapter == "systemone_decide" {
+        .Some("decide")
+    } else if adapter == "openai_asr" || adapter == "whisper_local" || adapter == "elevenlabs_asr" || adapter == "deepgram_asr" {
+        .Some("asr")
+    } else if adapter == "openai_tts" || adapter == "elevenlabs_tts" || adapter == "cartesia_tts" || adapter == "tts_process" {
+        .Some("tts")
+    } else if adapter == "elevenlabs_clone" {
+        .Some("clone")
+    } else {
+        .None
+    }
+}
+
+/// Whether a profile can serve the given capability slot.
+pub fn profile_serves(p: EngineProfile, cap: str) -> bool {
+    let a = adapter_capability(p.adapter)
+    match a {
+        .Some(ac) => ac == cap || (cap == "decide" && ac == "chat"),
+        .None => false,
+    }
+}
+
+/// v0.4.0 internal defaults (A2): chat = Ollama/Basalt bridge, decide = local d1.
+pub fn internal_chat_profile() -> EngineProfile {
+    EngineProfile {
+        name: "internal-chat",
+        adapter: "ollama_chat",
+        url: .Some("http://127.0.0.1:11435"),
+        model: .Some("qwen4-basalt"),
+        api_key_env: .None,
+        voice: .None,
+        command: .None,
+        args: [],
+    }
+}
+
+pub fn internal_decide_profile() -> EngineProfile {
+    EngineProfile {
+        name: "internal-d1",
+        adapter: "systemone_decide",
+        url: .Some("http://127.0.0.1:8084"),
+        model: .None,
+        api_key_env: .None,
+        voice: .None,
+        command: .None,
+        args: [],
+    }
+}
+
+/// Inline profiles built from the legacy --bridge/--model/--d1 overrides. The URL
+/// is the full endpoint the user passed; join_url in http.blood tolerates it.
+pub fn legacy_chat_profile(url: str, model: str) -> EngineProfile {
+    EngineProfile {
+        name: "legacy-bridge",
+        adapter: "ollama_chat",
+        url: .Some(url.clone()),
+        model: .Some(model.clone()),
+        api_key_env: .None,
+        voice: .None,
+        command: .None,
+        args: [],
+    }
+}
+
+pub fn legacy_decide_profile(url: str) -> EngineProfile {
+    EngineProfile {
+        name: "legacy-d1",
+        adapter: "systemone_decide",
+        url: .Some(url.clone()),
+        model: .None,
+        api_key_env: .None,
+        voice: .None,
+        command: .None,
+        args: [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+/// Optional string field; a wrong-typed value (Bad) is treated as missing.
+fn j_opt(c: std.json.Cursor, k: str) -> Option<str> {
+    match try { c.opt_str(k)? } catch { std.json.Bad { .. } => .None } {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+/// The `args` string array; absent or wrong-typed yields an empty list.
+fn j_args(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let arr = match c.opt_field("args")? {
+        .Some(a) => a,
+        .None => return [],
+    }
+    let out: Vec<str> = []
+    let done = false
+    while !done {
+        let e = arr.next_elem()?
+        match e {
+            .Some(c2) => {
+                let s = c2.as_str()?
+                out.push(s.clone())
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+/// One profile object. Missing/empty `name` or `adapter` makes it invalid (None);
+/// unknown fields are ignored by construction (only known keys are read).
+fn parse_profile(c: std.json.Cursor) -> Option<EngineProfile> {
+    let built = try {
+        let .Some(nm) = c.opt_str("name")? else { return .None }
+        let name = nm.clone()
+        let .Some(ad) = c.opt_str("adapter")? else { return .None }
+        let adapter = ad.clone()
+        if name.is_empty() || adapter.is_empty() {
+            return .None
+        }
+        EngineProfile {
+            name,
+            adapter,
+            url: j_opt(c, "url"),
+            model: j_opt(c, "model"),
+            api_key_env: j_opt(c, "api_key_env"),
+            voice: j_opt(c, "voice"),
+            command: j_opt(c, "command"),
+            args: j_args(c)?,
+        }
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(built)
+}
+
+/// Parse engines.json text: { "engines": [profile...], "defaults": {cap: name} }.
+/// Duplicate profile names: first occurrence wins. Unknown capability keys in
+/// `defaults` are ignored. Malformed JSON fails with std.json.Bad.
+pub fn parse_engines_json(text: str) -> EnginesConfig fails { std.json.Bad } {
+    // Full-document validation: the cursor is lazy, so force a complete parse
+    // first; malformed JSON fails here even when the known keys are absent.
+    let _valid = std.json.format_pretty(text)?
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let profiles: Vec<EngineProfile> = []
+    let defaults: Map<str, str> = Map.new<str, str>()
+    let seen = Set.new<str>()
+    let eng_field = try { root.opt_field("engines")? } catch { std.json.Bad { .. } => .None }
+    match eng_field {
+        .Some(arr) => {
+            let ec = arr
+            let done = false
+            while !done {
+                let e = ec.next_elem()?
+                match e {
+                    .Some(c) => {
+                        match parse_profile(c) {
+                            .Some(p) => {
+                                let nm = p.name.clone()
+                                if !seen.contains(nm) {
+                                    seen.insert(nm)
+                                    profiles.push(p)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => break,
+                }
+            }
+        }
+        .None => {}
+    }
+    let def_field = try { root.opt_field("defaults")? } catch { std.json.Bad { .. } => .None }
+    match def_field {
+        .Some(obj) => {
+            let oc = obj
+            let done = false
+            while !done {
+                let f = oc.next_field()?
+                match f {
+                    .Some(fld) => {
+                        let k = fld.key_str()?
+                        let v = fld.value.as_str()?
+                        if k == "chat" || k == "decide" || k == "asr" || k == "tts" || k == "clone" {
+                            defaults.insert(k, v)
+                        }
+                    }
+                    .None => break,
+                }
+            }
+        }
+        .None => {}
+    }
+    EnginesConfig { profiles, defaults }
+}
+
+// ---------------------------------------------------------------------------
+// Lookup and resolution
+// ---------------------------------------------------------------------------
+
+fn profile_index(c: EnginesConfig, name: str) -> Option<u64> {
+    let n = c.profiles.len()
+    let i: u64 = 0
+    while i < n {
+        if c.profiles[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn profile_lookup(c: EnginesConfig, name: str) -> Option<EngineProfile> {
+    match profile_index(c, name) {
+        .Some(i) => c.profiles.get_cloned(i),
+        .None => .None,
+    }
+}
+
+/// Resolve the engine for one capability. Order (S1):
+/// 1. legacy direct override (--bridge/--model for chat, --d1 for decide);
+/// 2. CLI flag profile (--chat/--decide/--asr/--tts/--clone), if it serves the slot;
+/// 3. defaults.<cap>, if it serves the slot;
+/// 4. internal default (chat and decide only; A2). None when nothing applies.
+pub fn resolve_engine(cfg: Option<EnginesConfig>, cap: str, cli_flag: Option<str>, legacy: LegacyOverrides) -> Option<EngineProfile> {
+    if cap == "chat" {
+        match legacy.bridge {
+            .Some(u) => {
+                let mdl = match legacy.model {
+                    .Some(m) => m.clone(),
+                    .None => "qwen4-basalt",
+                }
+                return .Some(legacy_chat_profile(u, mdl))
+            }
+            .None => {}
+        }
+    }
+    if cap == "decide" {
+        match legacy.d1 {
+            .Some(u) => return .Some(legacy_decide_profile(u)),
+            .None => {}
+        }
+    }
+    let flag_hit: Option<EngineProfile> = .None
+    let def_hit: Option<EngineProfile> = .None
+    match cfg {
+        .Some(c) => {
+            match cli_flag {
+                .Some(n) => {
+                    match profile_lookup(c, n) {
+                        .Some(p) => {
+                            if profile_serves(p, cap) {
+                                flag_hit = .Some(p)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            match c.defaults.lookup(cap) {
+                .Some(n) => {
+                    match profile_lookup(c, n) {
+                        .Some(p) => {
+                            if profile_serves(p, cap) {
+                                def_hit = .Some(p)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match flag_hit {
+        .Some(p) => return .Some(p),
+        .None => {}
+    }
+    match def_hit {
+        .Some(p) => return .Some(p),
+        .None => {}
+    }
+    if cap == "chat" {
+        return .Some(internal_chat_profile())
+    }
+    if cap == "decide" {
+        return .Some(internal_decide_profile())
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Loading and display
+// ---------------------------------------------------------------------------
+
+/// Read and parse a config file. None when the file is missing, unreadable,
+/// invalid UTF-8 or invalid JSON (the caller warns and falls back to defaults).
+pub fn load_engines_config(path: str) -> Option<EnginesConfig> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    let text = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => return .None }
+    let cfg = try { parse_engines_json(text)? } catch { std.json.Bad { .. } => return .None }
+    .Some(cfg)
+}
+
+/// The default config location: engines.json relative to the process cwd.
+pub fn default_engines_path() -> Option<str> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists("engines.json")? } catch { std.sys.IoError { .. } => return .None }
+    if exists {
+        .Some("engines.json")
+    } else {
+        .None
+    }
+}
+
+fn default_label(c: EnginesConfig, cap: str) -> str {
+    match c.defaults.lookup(cap) {
+        .Some(n) => n.clone(),
+        .None => "-",
+    }
+}
+
+/// Human-readable profile list for `skytr engines list`. Never shows key values:
+/// profiles only carry environment-variable NAMES (api_key_env), which are safe.
+pub fn format_engines_list(cfg: Option<EnginesConfig>) -> str {
+    let out = ""
+    match cfg {
+        .Some(c) => {
+            if c.profiles.is_empty() {
+                out.push("no profiles configured\n")
+            } else {
+                let n = c.profiles.len()
+                let i: u64 = 0
+                while i < n {
+                    match c.profiles.get_cloned(i) {
+                        .Some(p) => {
+                            out.push(p.name)
+                            out.push("  ")
+                            out.push(p.adapter)
+                            match p.url {
+                                .Some(u) => {
+                                    out.push("  ")
+                                    out.push(u)
+                                }
+                                .None => {}
+                            }
+                            match p.model {
+                                .Some(m) => {
+                                    out.push("  ")
+                                    out.push(m)
+                                }
+                                .None => {}
+                            }
+                            match p.api_key_env {
+                                .Some(e) => {
+                                    out.push("  [key env: ")
+                                    out.push(e)
+                                    out.push("]")
+                                }
+                                .None => {}
+                            }
+                            out.push("\n")
+                        }
+                        .None => {}
+                    }
+                    i += 1
+                }
+            }
+            out.push("defaults:")
+            out.push(" chat=")
+            out.push(default_label(c, "chat"))
+            out.push(" decide=")
+            out.push(default_label(c, "decide"))
+            out.push(" asr=")
+            out.push(default_label(c, "asr"))
+            out.push(" tts=")
+            out.push(default_label(c, "tts"))
+            out.push(" clone=")
+            out.push(default_label(c, "clone"))
+            out.push("\n")
+        }
+        .None => out.push("no engines config (internal defaults)\n"),
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "adapter_capability maps known adapters and rejects unknown" {
+    assert adapter_capability("ollama_chat") == .Some("chat")
+    assert adapter_capability("openai_chat") == .Some("chat")
+    assert adapter_capability("anthropic_chat") == .Some("chat")
+    assert adapter_capability("systemone_decide") == .Some("decide")
+    assert adapter_capability("openai_asr") == .Some("asr")
+    assert adapter_capability("whisper_local") == .Some("asr")
+    assert adapter_capability("deepgram_asr") == .Some("asr")
+    assert adapter_capability("openai_tts") == .Some("tts")
+    assert adapter_capability("tts_process") == .Some("tts")
+    assert adapter_capability("elevenlabs_clone") == .Some("clone")
+    assert adapter_capability("nope") == .None
+}
+
+test "parse_engines_json reads profiles and defaults" {
+    let j = "{\"engines\": [{\"name\": \"ollama\", \"adapter\": \"ollama_chat\", \"url\": \"http://127.0.0.1:11435\", \"model\": \"qwen4-basalt\"}, {\"name\": \"openai\", \"adapter\": \"openai_chat\", \"url\": \"https://api.openai.com/v1\", \"model\": \"gpt-4.1-mini\", \"api_key_env\": \"OPENAI_API_KEY\"}], \"defaults\": {\"chat\": \"ollama\", \"decide\": \"d1\"}}"
+    let cfg = parse_engines_json(j)?
+    assert cfg.profiles.len() == 2
+    match cfg.profiles.get_cloned(0) {
+        .Some(p0) => {
+            assert p0.name == "ollama"
+            assert p0.adapter == "ollama_chat"
+            match p0.url {
+                .Some(u) => assert u == "http://127.0.0.1:11435",
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+    match cfg.profiles.get_cloned(1) {
+        .Some(p1) => {
+            assert p1.adapter == "openai_chat"
+            match p1.api_key_env {
+                .Some(e) => assert e == "OPENAI_API_KEY",
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+    assert cfg.defaults.lookup("chat") == .Some("ollama")
+    assert cfg.defaults.lookup("decide") == .Some("d1")
+}
+
+test "unknown profile fields ignored, duplicate names first-wins, unknown default caps ignored" {
+    let j = "{\"engines\": [{\"name\": \"a\", \"adapter\": \"openai_chat\", \"future\": 1, \"nested\": {\"x\": [1, 2]}}, {\"name\": \"a\", \"adapter\": \"ollama_chat\"}], \"defaults\": {\"chat\": \"a\", \"bogus\": \"x\"}}"
+    let cfg = parse_engines_json(j)?
+    assert cfg.profiles.len() == 1
+    match cfg.profiles.get_cloned(0) {
+        .Some(p) => assert p.adapter == "openai_chat",
+        .None => assert false,
+    }
+    assert cfg.defaults.lookup("bogus") == .None
+    assert cfg.defaults.lookup("chat") == .Some("a")
+}
+
+test "profile without name or adapter is skipped, empty object yields empty config" {
+    let j = "{\"engines\": [{\"adapter\": \"openai_chat\"}, {\"name\": \"ok\", \"adapter\": \"openai_tts\"}]}"
+    let cfg = parse_engines_json(j)?
+    assert cfg.profiles.len() == 1
+    match cfg.profiles.get_cloned(0) {
+        .Some(p) => assert p.name == "ok",
+        .None => assert false,
+    }
+    let empty = parse_engines_json("{}")?
+    assert empty.profiles.is_empty()
+    assert empty.defaults.len() == 0
+}
+
+test "malformed json fails to parse" {
+    let got = try {
+        let _c = parse_engines_json("not json")?
+        "ok"
+    } catch {
+        std.json.Bad { .. } => "bad",
+    }
+    assert got == "bad"
+}
+
+test "resolve: legacy bridge beats flag and default for chat" {
+    let j = "{\"engines\": [{\"name\": \"openai\", \"adapter\": \"openai_chat\", \"url\": \"https://api.openai.com/v1\"}], \"defaults\": {\"chat\": \"openai\"}}"
+    let cfg = parse_engines_json(j)?
+    let legacy = LegacyOverrides { bridge: .Some("http://127.0.0.1:11435/api/chat"), model: .None, d1: .None }
+    match resolve_engine(.Some(cfg), "chat", .Some("openai"), legacy) {
+        .Some(p) => {
+            assert p.adapter == "ollama_chat"
+            assert p.name == "legacy-bridge"
+        }
+        .None => assert false,
+    }
+}
+
+test "resolve: cli flag beats default, default beats internal" {
+    let j = "{\"engines\": [{\"name\": \"a\", \"adapter\": \"ollama_chat\"}, {\"name\": \"b\", \"adapter\": \"openai_chat\"}], \"defaults\": {\"chat\": \"a\"}}"
+    let cfg = parse_engines_json(j)?
+    let none = LegacyOverrides { bridge: .None, model: .None, d1: .None }
+    match resolve_engine(.Some(cfg), "chat", .Some("b"), none) {
+        .Some(p) => assert p.name == "b",
+        .None => assert false,
+    }
+    let cfg2 = parse_engines_json(j)?
+    match resolve_engine(.Some(cfg2), "chat", .None, none) {
+        .Some(p) => assert p.name == "a",
+        .None => assert false,
+    }
+}
+
+test "resolve: no config falls back to v0.4.0 internal defaults" {
+    let none = LegacyOverrides { bridge: .None, model: .None, d1: .None }
+    match resolve_engine(.None, "chat", .None, none) {
+        .Some(p) => {
+            assert p.adapter == "ollama_chat"
+            match p.url {
+                .Some(u) => assert u == "http://127.0.0.1:11435",
+                .None => assert false,
+            }
+            match p.model {
+                .Some(m) => assert m == "qwen4-basalt",
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+    match resolve_engine(.None, "decide", .None, none) {
+        .Some(p) => {
+            assert p.adapter == "systemone_decide"
+            match p.url {
+                .Some(u) => assert u == "http://127.0.0.1:8084",
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+}
+
+test "resolve: wrong-capability flag falls through; chat adapter can serve decide" {
+    let j = "{\"engines\": [{\"name\": \"w\", \"adapter\": \"whisper_local\"}, {\"name\": \"gpt\", \"adapter\": \"openai_chat\"}], \"defaults\": {}}"
+    let cfg = parse_engines_json(j)?
+    let none = LegacyOverrides { bridge: .None, model: .None, d1: .None }
+    match resolve_engine(.Some(cfg), "chat", .Some("w"), none) {
+        .Some(p) => assert p.adapter == "ollama_chat",
+        .None => assert false,
+    }
+    let cfg2 = parse_engines_json(j)?
+    match resolve_engine(.Some(cfg2), "decide", .Some("gpt"), none) {
+        .Some(p) => assert p.name == "gpt",
+        .None => assert false,
+    }
+}
+
+test "resolve: asr without flag or default has no internal fallback" {
+    let j = "{\"engines\": [{\"name\": \"w\", \"adapter\": \"whisper_local\"}], \"defaults\": {}}"
+    let cfg = parse_engines_json(j)?
+    let none = LegacyOverrides { bridge: .None, model: .None, d1: .None }
+    match resolve_engine(.Some(cfg), "asr", .None, none) {
+        .Some(_) => assert false,
+        .None => {}
+    }
+}
+
+test "format_engines_list shows profiles, key env names and defaults" {
+    let j = "{\"engines\": [{\"name\": \"openai\", \"adapter\": \"openai_chat\", \"url\": \"https://api.openai.com/v1\", \"model\": \"gpt-4.1-mini\", \"api_key_env\": \"OPENAI_API_KEY\"}], \"defaults\": {\"chat\": \"openai\"}}"
+    let cfg = parse_engines_json(j)?
+    let s = format_engines_list(.Some(cfg))
+    assert s.contains("openai  openai_chat")
+    assert s.contains("[key env: OPENAI_API_KEY]")
+    assert s.contains("defaults:")
+    assert s.contains("chat=openai")
+    let none = format_engines_list(.None)
+    assert none.contains("internal defaults")
+}
