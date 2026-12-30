@@ -66,7 +66,7 @@ pub fn table_entries_with_translations(en: Vec<(u32, str)>, lines: Vec<Line>) ->
 
 /// Translate one stem's tables (one entry per extension) and write `<stem>_<lang><ext>`
 /// into `outdir`. Returns the pipeline stats and the written paths.
-fn process_stem(stem: str, en_rows: Map<str, Vec<(u32, str)>>, es_rows: Map<str, Vec<(u32, str)>>, refs_on: bool, refs: Set<u32>, outdir: str, lang: str, glossary: Map<str, str>, bridge: str, model: str, limit: u64, no_llm: bool, max_chunk: u64, d1_url: str, d1_min_conf: f64, use_d1: bool, progress: str) -> (TranslateStats, u64, u64, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+fn process_stem(stem: str, en_rows: Map<str, Vec<(u32, str)>>, es_rows: Map<str, Vec<(u32, str)>>, refs_on: bool, refs: Set<u32>, outdir: str, lang: str, glossary: Map<str, str>, engine: EngineProfile, limit: u64, no_llm: bool, max_chunk: u64, d1_url: str, d1_min_conf: f64, use_d1: bool, progress: str) -> (TranslateStats, u64, u64, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let stats = TranslateStats { glossary: 0, code: 0, filtered: 0, llm: 0, failed: 0, pending: 0 }
     let official: u64 = 0
     let written: u64 = 0
@@ -95,7 +95,7 @@ fn process_stem(stem: str, en_rows: Map<str, Vec<(u32, str)>>, es_rows: Map<str,
                         official += 1
                     }
                 }
-                let st = translate_lines(mut lines, glossary, bridge, model, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, progress)
+                let st = translate_lines(mut lines, glossary, engine, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, progress)
                 stats.glossary += st.glossary
                 stats.code += st.code
                 stats.filtered += st.filtered
@@ -123,7 +123,7 @@ fn process_stem(stem: str, en_rows: Map<str, Vec<(u32, str)>>, es_rows: Map<str,
 ///    all entries are translated.
 /// Writes `<stem>_<lang>.<ext>` tables into `outdir`. `tsv` optionally receives a review
 /// report (single-table runs only); progress is saved there or to a scratch file.
-pub fn strings_translate(source: str, outdir: str, lang: str, glossary: Map<str, str>, bridge: str, model: str, limit: u64, no_llm: bool, max_chunk: u64, d1_url: str, d1_min_conf: f64, use_d1: bool, tsv: str) -> StransOut needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn strings_translate(source: str, outdir: str, lang: str, glossary: Map<str, str>, engine: EngineProfile, limit: u64, no_llm: bool, max_chunk: u64, d1_url: str, d1_min_conf: f64, use_d1: bool, tsv: str) -> StransOut needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let stats = TranslateStats { glossary: 0, code: 0, filtered: 0, llm: 0, failed: 0, pending: 0 }
     let official: u64 = 0
     let written: u64 = 0
@@ -184,7 +184,7 @@ pub fn strings_translate(source: str, outdir: str, lang: str, glossary: Map<str,
         }
         let refs_on = loc && n_ids > 0
         let progress = if tsv.is_empty() { scratch.clone() } else { tsv.clone() }
-        let (st, off, w, ps) = process_stem(info.stem.clone(), en_rows, es_rows, refs_on, refs, outdir, lang, glossary, bridge, model, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, progress)?
+        let (st, off, w, ps) = process_stem(info.stem.clone(), en_rows, es_rows, refs_on, refs, outdir, lang, glossary, engine, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, progress)?
         stats.glossary += st.glossary
         stats.code += st.code
         stats.filtered += st.filtered
@@ -249,7 +249,7 @@ pub fn strings_translate(source: str, outdir: str, lang: str, glossary: Map<str,
             if en_found == 0 {
                 continue
             }
-            let (st, off, w, ps) = process_stem(stem, en_rows, es_rows, false, Set.new<u32>(), outdir, lang, glossary, bridge, model, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, progress)?
+            let (st, off, w, ps) = process_stem(stem, en_rows, es_rows, false, Set.new<u32>(), outdir, lang, glossary, engine, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, progress)?
             stats.glossary += st.glossary
             stats.code += st.code
             stats.filtered += st.filtered

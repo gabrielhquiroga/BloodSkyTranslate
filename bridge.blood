@@ -43,11 +43,17 @@ pub fn chat_body(model: str, prompt: str) -> str {
 // http_post_json moved to http.blood (shared transport module); bridge_chat and
 // the d1 client call it from there.
 
-/// Call the bridge and return the assistant content, or None on any transport/parse error.
-pub fn bridge_chat(bridge_url: str, model: str, text: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+/// Pick the translation prompt for a text (HTML variant when it carries tags or
+/// pagebreak markers) and embed the text into it.
+pub fn translation_prompt(text: str) -> str {
     let is_html = text.contains("<") || text.contains("[pagebreak]")
     let q = if is_html { QUERY_HTML } else { QUERY }
-    let prompt = q.replace("[TEXT TO TRANSLATE]", text)
+    q.replace("[TEXT TO TRANSLATE]", text)
+}
+
+/// Call the bridge and return the assistant content, or None on any transport/parse error.
+pub fn bridge_chat(bridge_url: str, model: str, text: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let prompt = translation_prompt(text)
     let body = chat_body(model, prompt)
     let resp = http_post_json(bridge_url, body, timeout_s)
     match resp {

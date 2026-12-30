@@ -1,0 +1,197 @@
+// Chat engine adapters: one call site for every chat profile (ollama_chat,
+// openai_chat, anthropic_chat). The adapter changes transport/body/parse only;
+// translation prompts (bridge.blood) and QA/chunking (pipeline.blood) are untouched.
+// API keys are read from the environment at call time (api_key_env NAME in the
+// profile); a missing/empty variable means "no engine" and the caller warns once.
+namespace blood_sky_translate
+
+/// The key value for a profile, or None when no variable is named or it is unset/empty.
+pub fn engine_api_key(p: EngineProfile) -> Option<str> needs { std.sys.Env } {
+    match p.api_key_env {
+        .None => .None,
+        .Some(name) => {
+            match std.sys.Env.var(name) {
+                .Some(v) => {
+                    let t = v.trim().clone()
+                    if t.is_empty() {
+                        .None
+                    } else {
+                        .Some(t)
+                    }
+                }
+                .None => .None,
+            }
+        }
+    }
+}
+
+/// One-shot warning for a chat engine that requires a key but cannot use one.
+/// None when the engine is usable (or needs no key).
+pub fn chat_engine_warning(p: EngineProfile) -> Option<str> needs { std.sys.Env } {
+    let needs_key = p.adapter == "openai_chat" || p.adapter == "anthropic_chat"
+    if !needs_key {
+        return .None
+    }
+    match p.api_key_env {
+        .None => {
+            let w = "warning: engine '${p.name}' (${p.adapter}) has no api_key_env in its profile; LLM lines will fail"
+            .Some(w)
+        }
+        .Some(name) => {
+            match std.sys.Env.var(name) {
+                .Some(v) => {
+                    if v.trim().is_empty() {
+                        let w = "warning: environment variable $name for engine '${p.name}' is empty; LLM lines will fail"
+                        .Some(w)
+                    } else {
+                        .None
+                    }
+                }
+                .None => {
+                    let w = "warning: environment variable $name for engine '${p.name}' is not set; LLM lines will fail"
+                    .Some(w)
+                }
+            }
+        }
+    }
+}
+
+/// OpenAI Chat Completions body (also Groq, OpenRouter, Together, DeepInfra,
+/// vLLM, llama.cpp-server, Ollama compat mode).
+pub fn openai_chat_body(model: str, prompt: str) -> str {
+    let out = "{\"model\":\""
+    out.push(json_escape(model))
+    out.push("\",\"messages\":[{\"role\":\"user\",\"content\":\"")
+    out.push(json_escape(prompt))
+    out.push("\"}],\"temperature\":0.1}")
+    out
+}
+
+/// Anthropic Messages body.
+pub fn anthropic_chat_body(model: str, prompt: str) -> str {
+    let out = "{\"model\":\""
+    out.push(json_escape(model))
+    out.push("\",\"max_tokens\":4096,\"messages\":[{\"role\":\"user\",\"content\":\"")
+    out.push(json_escape(prompt))
+    out.push("\"}]}")
+    out
+}
+
+/// Call the chat engine described by the profile and return the assistant text.
+/// None when the engine cannot be used (no url/model, missing API key) or the
+/// transport/parse fails. Unknown adapters are refused without any network call.
+pub fn chat_adapter_call(p: EngineProfile, prompt: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if p.adapter == "ollama_chat" {
+        let mdl = match p.model {
+            .Some(m) => m.clone(),
+            .None => "qwen4-basalt",
+        }
+        let base = match p.url {
+            .Some(u) => u.clone(),
+            .None => return .None,
+        }
+        let url = join_url(base, "api/chat")
+        let body = chat_body(mdl, prompt)
+        let raw = http_post_json(url, body, timeout_s)
+        return match raw {
+            .Some(s) => json_ollama_content(s),
+            .None => .None,
+        }
+    }
+    if p.adapter == "openai_chat" {
+        let mdl = match p.model {
+            .Some(m) => m.clone(),
+            .None => return .None,
+        }
+        let base = match p.url {
+            .Some(u) => u.clone(),
+            .None => return .None,
+        }
+        let key = match engine_api_key(p) {
+            .Some(k) => k,
+            .None => return .None,
+        }
+        let url = join_url(base, "chat/completions")
+        let body = openai_chat_body(mdl, prompt)
+        let headers: Vec<str> = []
+        headers.push("Content-Type: application/json")
+        headers.push("Authorization: Bearer ${key}")
+        let raw = http_post_json_h(url, body, timeout_s, headers)
+        return match raw {
+            .Some(s) => json_openai_content(s),
+            .None => .None,
+        }
+    }
+    if p.adapter == "anthropic_chat" {
+        let mdl = match p.model {
+            .Some(m) => m.clone(),
+            .None => return .None,
+        }
+        let base = match p.url {
+            .Some(u) => u.clone(),
+            .None => return .None,
+        }
+        let key = match engine_api_key(p) {
+            .Some(k) => k,
+            .None => return .None,
+        }
+        let url = join_url(base, "v1/messages")
+        let body = anthropic_chat_body(mdl, prompt)
+        let headers: Vec<str> = []
+        headers.push("Content-Type: application/json")
+        headers.push("x-api-key: ${key}")
+        headers.push("anthropic-version: 2023-06-01")
+        let raw = http_post_json_h(url, body, timeout_s, headers)
+        return match raw {
+            .Some(s) => json_anthropic_content(s),
+            .None => .None,
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "openai_chat_body embeds model, prompt and temperature" {
+    let b = openai_chat_body("gpt-4.1-mini", "Traduce esto")
+    assert b.contains("\"model\":\"gpt-4.1-mini\"")
+    assert b.contains("\"content\":\"Traduce esto\"")
+    assert b.contains("\"temperature\":0.1")
+}
+
+test "anthropic_chat_body embeds model, max_tokens and prompt" {
+    let b = anthropic_chat_body("claude-test", "hola")
+    assert b.contains("\"model\":\"claude-test\"")
+    assert b.contains("\"max_tokens\":4096")
+    assert b.contains("\"content\":\"hola\"")
+}
+
+test "engine_api_key yields None for unnamed, unset or empty variables" {
+    provide { std.sys.Host } {
+        let p_none = EngineProfile { name: "x", adapter: "openai_chat", url: .None, model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert engine_api_key(p_none).is_none()
+        let p_unset = EngineProfile { name: "x", adapter: "openai_chat", url: .None, model: .None, api_key_env: .Some("SKYTR_TEST_UNSET_VAR"), voice: .None, command: .None, args: [] }
+        assert engine_api_key(p_unset).is_none()
+    }
+}
+
+test "chat_engine_warning fires only for key-requiring engines without a usable key" {
+    provide { std.sys.Host } {
+        let ollama = EngineProfile { name: "ollama", adapter: "ollama_chat", url: .None, model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert chat_engine_warning(ollama).is_none()
+        let openai_no_key = EngineProfile { name: "openai", adapter: "openai_chat", url: .None, model: .None, api_key_env: .Some("SKYTR_TEST_UNSET_VAR"), voice: .None, command: .None, args: [] }
+        let w = chat_engine_warning(openai_no_key)
+        assert w.is_some()
+        let ws = w.unwrap_or("none")
+        assert ws.contains("SKYTR_TEST_UNSET_VAR")
+    }
+}
+
+test "chat_adapter_call refuses unknown adapters without network" {
+    provide { std.sys.Host } {
+        let p = EngineProfile { name: "x", adapter: "nope", url: .Some("http://127.0.0.1:1"), model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert chat_adapter_call(p, "hola", 1).is_none()
+    }
+}
