@@ -5,7 +5,7 @@
     { "name": "anthropic", "adapter": "anthropic_chat", "url": "https://api.anthropic.com", "model": "claude-sonnet-4-5", "api_key_env": "ANTHROPIC_API_KEY" },
     { "name": "d1", "adapter": "systemone_decide", "url": "http://127.0.0.1:8084" },
     { "name": "openai-asr", "adapter": "openai_asr", "url": "https://api.openai.com/v1", "model": "whisper-1", "api_key_env": "OPENAI_API_KEY" },
-    { "name": "whisper-local", "adapter": "whisper_local", "command": "C:/dev/whisper/.venv/Scripts/python.exe", "args": ["transcribir.py", "{input}", "--salida", "{output}", "--idioma", "{lang}"] },
+    { "name": "whisper-local", "adapter": "whisper_local", "command": "whisper-wrapper.cmd", "args": ["{input}", "{output}", "{lang}"], "model": "large-v3-turbo" },
     { "name": "elevenlabs-asr", "adapter": "elevenlabs_asr", "url": "https://api.elevenlabs.io", "model": "eleven_turbo_v2", "api_key_env": "ELEVENLABS_API_KEY" },
     { "name": "deepgram", "adapter": "deepgram_asr", "url": "https://api.deepgram.com", "model": "nova-2", "api_key_env": "DEEPGRAM_API_KEY" },
     { "name": "openai-tts", "adapter": "openai_tts", "url": "https://api.openai.com/v1", "model": "gpt-4o-mini-tts", "voice": "alloy", "api_key_env": "OPENAI_API_KEY" },

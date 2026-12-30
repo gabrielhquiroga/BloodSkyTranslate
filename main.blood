@@ -9,7 +9,7 @@ fn err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-const VALUE_FLAGS: [str; 24] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide"]
+const VALUE_FLAGS: [str; 25] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide", "--asr"]
 
 fn has_flag(args: Vec<str>, name: str) -> bool {
     for a in args {
@@ -83,6 +83,7 @@ fn usage() needs { std.sys.Stdio } {
     out("                                               extract one file from a BSA (LZ4-compressed archives supported)\n")
     out("  glossary <glossary.tsv> <term> [--limit N]    look up an official game term\n")
     out("  engines list|test <name> [--engines path]     show profiles or smoke-test a chat engine (never shows keys)\n")
+    out("  asr <audio> [--asr NAME] [--lang es] [-o out.txt]   transcribe audio with the configured ASR engine\n")
     out("  translate --lines <l.tsv> [-o out.tsv] [--glossary glossary.tsv] [--bridge URL]\n")
     out("            [--model NAME] [--chat NAME] [--limit N] [--no-llm] [--max-chunk N]\n")
     out("            [--d1 URL] [--decide NAME] [--d1-min-conf 0.55] [--no-d1]\n")
@@ -700,6 +701,56 @@ fn resolve_decide_engine(args: Vec<str>) -> Option<EngineProfile> needs { std.sy
     }
 }
 
+fn cmd_asr(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let pos = positionals(args)
+    if pos.len() < 1 {
+        err("asr: need an audio file\n")
+        return 1
+    }
+    let audio = pos[0].clone()
+    let exists = try { std.sys.Fs.exists(audio)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        err("asr: file not found: $audio\n")
+        return 1
+    }
+    let lang = arg_val(args, "--lang") ?? "auto"
+    let outp = arg_val(args, "-o") ?? (arg_val(args, "--output") ?? "")
+    let legacy = LegacyOverrides { bridge: .None, model: .None, d1: .None }
+    let cfg = engines_from_args(args)
+    let engine = match resolve_engine(cfg, "asr", arg_val(args, "--asr"), legacy) {
+        .Some(e) => e,
+        .None => {
+            err("asr: no ASR engine configured (use --asr <name> or defaults.asr in engines.json)\n")
+            return 1
+        }
+    }
+    match asr_engine_warning(engine) {
+        .Some(w) => err("${w}\n"),
+        .None => {}
+    }
+    let text = match asr_transcribe(engine, audio, lang, 300) {
+        .Some(t) => t,
+        .None => {
+            err("asr: engine '${engine.name}' failed (check audio, url, model and api_key_env)\n")
+            return 1
+        }
+    }
+    if outp.is_empty() {
+        out("${text}\n")
+    } else {
+        try {
+            std.sys.write_text(outp, text)?
+        } catch {
+            std.sys.IoError { .. } => {
+                err("asr: cannot write $outp\n")
+                return 1
+            }
+        }
+        out("written: $outp\n")
+    }
+    0
+}
+
 fn cmd_engines(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let pos = positionals(args)
     let sub = if pos.len() >= 1 { pos[0].clone() } else { "list" }
@@ -955,6 +1006,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         cmd_translate(args)
     } else if cmd == "engines" {
         cmd_engines(args)
+    } else if cmd == "asr" {
+        cmd_asr(args)
     } else if cmd == "help" || cmd == "-h" || cmd == "--help" {
         usage()
         0

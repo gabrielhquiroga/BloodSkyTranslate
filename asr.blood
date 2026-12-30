@@ -1,0 +1,267 @@
+// ASR engine adapters (S5): speech-to-text for `skytr asr` and the dubbing
+// align stage. Remote engines go through http.blood (multipart or raw binary);
+// whisper_local runs a user-configured process with a placeholder template.
+// API keys are read from the environment at call time (api_key_env NAME).
+namespace blood_sky_translate
+
+/// Deepgram /v1/listen URL with query params: model always when set, language
+/// unless it is empty or "auto".
+pub fn deepgram_listen_url(base: str, model: str, lang: str) -> str {
+    let url = join_url(base, "v1/listen")
+    let q = ""
+    if !model.is_empty() {
+        q.push("?model=")
+        q.push(model)
+    }
+    if !lang.is_empty() && lang != "auto" {
+        if q.is_empty() {
+            q.push("?language=")
+        } else {
+            q.push("&language=")
+        }
+        q.push(lang)
+    }
+    "${url}${q}"
+}
+
+/// One whisper_local argv entry with placeholders expanded.
+pub fn template_arg(t: str, input: str, output: str, lang: str, model: str) -> str {
+    let out = t.replace("{input}", input)
+    out = out.replace("{output}", output)
+    out = out.replace("{lang}", lang)
+    out = out.replace("{model}", model)
+    out
+}
+
+/// Multipart text fields for openai_asr (OpenAI and Groq-compatible shape).
+pub fn openai_asr_fields(model: str, lang: str) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = []
+    if !model.is_empty() {
+        fields.push(("model", model.clone()))
+    }
+    if !lang.is_empty() && lang != "auto" {
+        fields.push(("language", lang.clone()))
+    }
+    fields.push(("response_format", "json"))
+    fields
+}
+
+/// Multipart text fields for elevenlabs_asr.
+pub fn elevenlabs_asr_fields(model: str) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = []
+    if !model.is_empty() {
+        fields.push(("model_id", model.clone()))
+    }
+    fields
+}
+
+/// One-shot warning for ASR engine configuration problems (missing command or
+/// unusable API key). None when the engine is usable as configured.
+pub fn asr_engine_warning(p: EngineProfile) -> Option<str> needs { std.sys.Env } {
+    if p.adapter == "whisper_local" {
+        match p.command {
+            .None => {}
+            .Some(_) => return .None,
+        }
+        let w = "warning: engine '${p.name}' (whisper_local) has no command in its profile; ASR will fail"
+        return .Some(w)
+    }
+    let needs_key = p.adapter == "openai_asr" || p.adapter == "elevenlabs_asr" || p.adapter == "deepgram_asr"
+    if !needs_key {
+        return .None
+    }
+    match p.api_key_env {
+        .None => {}
+        .Some(name) => {
+            match engine_api_key(p) {
+                .Some(_) => return .None,
+                .None => {}
+            }
+            let w = "warning: API key for engine '${p.name}' is missing or empty (variable $name); ASR will fail"
+            return .Some(w)
+        }
+    }
+    let w = "warning: engine '${p.name}' (${p.adapter}) has no api_key_env in its profile; ASR will fail"
+    return .Some(w)
+}
+
+/// Run a whisper_local (or any process) engine: expand the args template with
+/// {input}/{output}/{lang}/{model}; when the template mentions {output} the text
+/// is read from that file, otherwise stdout is used.
+fn whisper_local_run(p: EngineProfile, audio_path: str, lang: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let cmd_path = match p.command {
+        .Some(c) => c.clone(),
+        .None => return .None,
+    }
+    let model = match p.model {
+        .Some(m) => m.clone(),
+        .None => "",
+    }
+    let temp = std.sys.Env.var("TEMP") ?? "."
+    let out_path = "${temp}\\skytr_asr_out.txt"
+    let has_output = false
+    for a in p.args {
+        if a.contains("{output}") {
+            has_output = true
+            break
+        }
+    }
+    let cmd = std.sys.command(cmd_path)
+    cmd.timeout_ns = timeout_s * 1000000000
+    for a in p.args {
+        cmd.args.push(template_arg(a, audio_path, out_path, lang, model))
+    }
+    let outp = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let ok = match outp.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok {
+        return .None
+    }
+    if has_output {
+        let t = try {
+            std.sys.Fs.read_text(out_path)?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+            std.Malformed { .. } => return .None,
+        }
+        try { std.sys.Fs.remove(out_path)? } catch { std.sys.IoError { .. } => {} }
+        if t.trim().is_empty() {
+            .None
+        } else {
+            .Some(t)
+        }
+    } else {
+        if outp.stdout.trim().is_empty() {
+            .None
+        } else {
+            .Some(outp.stdout)
+        }
+    }
+}
+
+/// Transcribe one audio file with the ASR engine described by the profile.
+/// None when the engine cannot be used (missing url/command/key, wrong adapter)
+/// or the transport/transcription fails.
+pub fn asr_transcribe(p: EngineProfile, audio_path: str, lang: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if p.adapter == "whisper_local" {
+        return whisper_local_run(p, audio_path, lang, timeout_s)
+    }
+    let base = match p.url {
+        .Some(u) => u.clone(),
+        .None => return .None,
+    }
+    let model = match p.model {
+        .Some(m) => m.clone(),
+        .None => "",
+    }
+    if p.adapter == "openai_asr" {
+        let key = match engine_api_key(p) {
+            .Some(k) => k,
+            .None => return .None,
+        }
+        let url = join_url(base, "audio/transcriptions")
+        let fields = openai_asr_fields(model, lang)
+        let headers: Vec<str> = []
+        headers.push("Authorization: Bearer ${key}")
+        let file_field: Option<(str, str, str)> = .Some(("file", audio_path.clone(), ""))
+        let raw = http_post_multipart(url, fields, file_field, timeout_s, headers)
+        return match raw {
+            .Some(s) => json_transcript_text(s),
+            .None => .None,
+        }
+    }
+    if p.adapter == "elevenlabs_asr" {
+        let key = match engine_api_key(p) {
+            .Some(k) => k,
+            .None => return .None,
+        }
+        let url = join_url(base, "v1/speech-to-text")
+        let fields = elevenlabs_asr_fields(model)
+        let headers: Vec<str> = []
+        headers.push("xi-api-key: ${key}")
+        let file_field: Option<(str, str, str)> = .Some(("file", audio_path.clone(), ""))
+        let raw = http_post_multipart(url, fields, file_field, timeout_s, headers)
+        return match raw {
+            .Some(s) => json_transcript_text(s),
+            .None => .None,
+        }
+    }
+    if p.adapter == "deepgram_asr" {
+        let key = match engine_api_key(p) {
+            .Some(k) => k,
+            .None => return .None,
+        }
+        let url = deepgram_listen_url(base, model, lang)
+        let headers: Vec<str> = []
+        headers.push("Authorization: Token ${key}")
+        let raw = http_post_binary(url, audio_path, "audio/wav", timeout_s, headers)
+        return match raw {
+            .Some(s) => json_deepgram_transcript(s),
+            .None => .None,
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "deepgram_listen_url builds query params" {
+    assert deepgram_listen_url("https://api.deepgram.com", "nova-2", "es") == "https://api.deepgram.com/v1/listen?model=nova-2&language=es"
+    assert deepgram_listen_url("https://api.deepgram.com/", "nova-2", "auto") == "https://api.deepgram.com/v1/listen?model=nova-2"
+    assert deepgram_listen_url("https://api.deepgram.com/v1/listen", "", "") == "https://api.deepgram.com/v1/listen"
+    assert deepgram_listen_url("https://api.deepgram.com", "", "es") == "https://api.deepgram.com/v1/listen?language=es"
+}
+
+test "template_arg expands whisper_local placeholders" {
+    assert template_arg("{input}", "a.wav", "out.txt", "es", "whisper-1") == "a.wav"
+    assert template_arg("{output}", "a.wav", "out.txt", "es", "") == "out.txt"
+    assert template_arg("{lang}", "a.wav", "out.txt", "es", "") == "es"
+    assert template_arg("{model}", "a.wav", "out.txt", "", "large-v3") == "large-v3"
+    assert template_arg("--idioma", "{lang}", "", "es", "") == "--idioma"
+    assert template_arg("plain", "x", "y", "z", "w") == "plain"
+}
+
+test "openai_asr_fields and elevenlabs_asr_fields carry model, language and format" {
+    let f = openai_asr_fields("whisper-1", "es")
+    assert f.len() == 3
+    assert f[0].0 == "model" && f[0].1 == "whisper-1"
+    assert f[1].0 == "language" && f[1].1 == "es"
+    assert f[2].0 == "response_format" && f[2].1 == "json"
+    let auto = openai_asr_fields("whisper-1", "auto")
+    assert auto.len() == 2
+    let e = elevenlabs_asr_fields("eleven_turbo_v2")
+    assert e.len() == 1
+    assert e[0].0 == "model_id" && e[0].1 == "eleven_turbo_v2"
+    assert elevenlabs_asr_fields("").is_empty()
+}
+
+test "asr_engine_warning fires for missing command or unusable key" {
+    provide { std.sys.Host } {
+        let wl_nocmd = EngineProfile { name: "w", adapter: "whisper_local", url: .None, model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert asr_engine_warning(wl_nocmd).is_some()
+        let wl_cmd = EngineProfile { name: "w", adapter: "whisper_local", url: .None, model: .None, api_key_env: .None, voice: .None, command: .Some("python.exe"), args: ["{input}"] }
+        assert asr_engine_warning(wl_cmd).is_none()
+        let oai = EngineProfile { name: "oai", adapter: "openai_asr", url: .Some("https://api.openai.com/v1"), model: .None, api_key_env: .Some("SKYTR_TEST_UNSET_VAR"), voice: .None, command: .None, args: [] }
+        let w = asr_engine_warning(oai)
+        assert w.is_some()
+        let ws = w.unwrap_or("none")
+        assert ws.contains("SKYTR_TEST_UNSET_VAR")
+        let ollama_like = EngineProfile { name: "x", adapter: "ollama_chat", url: .None, model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert asr_engine_warning(ollama_like).is_none()
+    }
+}
+
+test "asr_transcribe refuses unknown adapters without network" {
+    provide { std.sys.Host } {
+        let p = EngineProfile { name: "x", adapter: "nope", url: .Some("http://127.0.0.1:1"), model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert asr_transcribe(p, "audio.wav", "es", 1).is_none()
+    }
+}

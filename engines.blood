@@ -333,11 +333,22 @@ pub fn resolve_engine(cfg: Option<EnginesConfig>, cap: str, cli_flag: Option<str
 // Loading and display
 // ---------------------------------------------------------------------------
 
+/// Drop a leading UTF-8 BOM (EF BB BF): Windows editors and PowerShell 5.1
+/// `Set-Content -Encoding UTF8` add it, and JSON parsing rejects it.
+fn skip_utf8_bom(bytes: Vec<u8>) -> Vec<u8> {
+    let n = bytes.len()
+    if n >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 {
+        return bytes.slice(3, n)
+    }
+    bytes.clone()
+}
+
 /// Read and parse a config file. None when the file is missing, unreadable,
 /// invalid UTF-8 or invalid JSON (the caller warns and falls back to defaults).
 pub fn load_engines_config(path: str) -> Option<EnginesConfig> needs { std.sys.Fs } {
     let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
-    let text = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => return .None }
+    let body = skip_utf8_bom(bytes)
+    let text = try { std.text.from_utf8(body)? } catch { std.Malformed { .. } => return .None }
     let cfg = try { parse_engines_json(text)? } catch { std.json.Bad { .. } => return .None }
     .Some(cfg)
 }
@@ -426,6 +437,24 @@ pub fn format_engines_list(cfg: Option<EnginesConfig>) -> str {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test "skip_utf8_bom strips a leading UTF-8 BOM only" {
+    let with: Vec<u8> = []
+    with.push(239)
+    with.push(187)
+    with.push(191)
+    with.push(104)
+    with.push(105)
+    let body = skip_utf8_bom(with)
+    assert body.len() == 2
+    assert body[0] == 104
+    let without: Vec<u8> = []
+    without.push(104)
+    without.push(105)
+    let same = skip_utf8_bom(without)
+    assert same.len() == 2
+    assert same[0] == 104
+}
 
 test "adapter_capability maps known adapters and rejects unknown" {
     assert adapter_capability("ollama_chat") == .Some("chat")
