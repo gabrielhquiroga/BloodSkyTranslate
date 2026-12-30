@@ -40,39 +40,8 @@ pub fn chat_body(model: str, prompt: str) -> str {
     out
 }
 
-/// POST a JSON body to an HTTP endpoint with curl.exe and return the response body.
-pub fn http_post_json(url: str, body: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let temp = std.sys.Env.var("TEMP") ?? "."
-    let path = "${temp}\\skytr_http_req.json"
-    try {
-        std.sys.Fs.write(path, std.bytes.of_str(body))?
-    } catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    let cmd = std.sys.command("curl.exe")
-    cmd.args.push("-s")
-    cmd.args.push("-S")
-    cmd.args.push("-m")
-    cmd.args.push(std.text.show(timeout_s))
-    cmd.args.push("-H")
-    cmd.args.push("Content-Type: application/json")
-    cmd.args.push("--data-binary")
-    cmd.args.push("@${path}")
-    cmd.args.push(url.clone())
-    let outp = try {
-        std.sys.Process.run_status(cmd)?
-    } catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    let ok_status = match outp.status {
-        .Code { code } => code == 0,
-        _ => false,
-    }
-    if !ok_status {
-        return .None
-    }
-    .Some(outp.stdout)
-}
+// http_post_json moved to http.blood (shared transport module); bridge_chat and
+// the d1 client call it from there.
 
 /// Call the bridge and return the assistant content, or None on any transport/parse error.
 pub fn bridge_chat(bridge_url: str, model: str, text: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -81,23 +50,9 @@ pub fn bridge_chat(bridge_url: str, model: str, text: str, timeout_s: u64) -> Op
     let prompt = q.replace("[TEXT TO TRANSLATE]", text)
     let body = chat_body(model, prompt)
     let resp = http_post_json(bridge_url, body, timeout_s)
-    let stdout = match resp {
-        .Some(s) => s,
-        .None => return .None,
-    }
-    let raw = std.bytes.of_str(stdout)
-    let cur = std.json.Cursor.new(raw)
-    let content = try {
-        let m = cur.field("message")?
-        let c2 = m.field("content")?
-        c2.as_str()?
-    } catch {
-        std.json.Bad { .. } => "",
-    }
-    if content.trim().is_empty() {
-        .None
-    } else {
-        .Some(content)
+    match resp {
+        .Some(stdout) => json_ollama_content(stdout),
+        .None => .None,
     }
 }
 

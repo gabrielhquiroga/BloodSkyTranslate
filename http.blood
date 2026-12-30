@@ -1,0 +1,486 @@
+// HTTP transport over curl.exe. Every network call in the package goes through
+// this module. API keys never reach argv: headers are handed to curl through a
+// temporary -K config file under %TEMP% that is removed right after the call.
+// Pure helpers (URL joining, -K escaping, JSON response extraction) are unit
+// tested; the curl runners are exercised by integration against local endpoints.
+namespace blood_sky_translate
+
+// ---------------------------------------------------------------------------
+// Pure string / URL helpers
+// ---------------------------------------------------------------------------
+
+/// Escape a header value for a quoted string in a curl -K config file. curl
+/// treats backslash as the escape character inside quoted values, so a literal
+/// backslash must be doubled and a literal quote prefixed. Control characters
+/// (newline, tab, ...) are never valid in a header value and are dropped.
+pub fn curl_k_escape(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == 92 {
+            out.push("\\\\")
+        } else if c == 34 {
+            out.push("\\\"")
+        } else if c < 32 {
+            // drop control chars
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// Replace backslashes with forward slashes. curl accepts forward slashes on
+/// Windows and it avoids backslash ambiguity inside -F / --data-binary args.
+pub fn to_forward_slashes(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == 92 {
+            out.push("/")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+fn trim_trailing_slashes(s: str) -> str {
+    let n = s.len()
+    let i = n
+    while i > 0 {
+        let b = s.byte(i - 1)
+        if b == 47 {
+            i -= 1
+        } else {
+            break
+        }
+    }
+    s[0..i].clone()
+}
+
+fn trim_leading_slashes(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 47 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    s[i..n].clone()
+}
+
+/// Join a base URL with an endpoint path. If the base already ends with the
+/// path, the base is returned unchanged (no duplication). Slashes are
+/// normalized: trailing slashes on the base and leading slashes on the path are
+/// trimmed, then a single "/" separates them.
+pub fn join_url(base: str, path: str) -> str {
+    let b = trim_trailing_slashes(base)
+    let p = trim_leading_slashes(path)
+    if p.is_empty() {
+        return b
+    }
+    if b.is_empty() {
+        return p
+    }
+    if b.ends_with("/${p}") {
+        return b
+    }
+    "${b}/${p}"
+}
+
+/// Build the contents of a curl -K config file from "Name: value" headers. Each
+/// header becomes a quoted `header = "..."` line; the value is escaped so a
+/// stray quote or backslash cannot break out of the quoted value.
+pub fn build_k_file(headers: Vec<str>) -> str {
+    let out = ""
+    for h in headers {
+        out.push("header = \"")
+        out.push(curl_k_escape(h))
+        out.push("\"\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON response field extraction (pure; None on missing field / bad JSON)
+// ---------------------------------------------------------------------------
+
+/// OpenAI Chat Completions: choices[0].message.content
+pub fn json_openai_content(raw: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let content = try {
+        cur.field("choices")?.index(0)?.field("message")?.field("content")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if content.trim().is_empty() {
+        .None
+    } else {
+        .Some(content)
+    }
+}
+
+/// Anthropic Messages: content[0].text
+pub fn json_anthropic_content(raw: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let content = try {
+        cur.field("content")?.index(0)?.field("text")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if content.trim().is_empty() {
+        .None
+    } else {
+        .Some(content)
+    }
+}
+
+/// Ollama /api/chat: message.content
+pub fn json_ollama_content(raw: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let content = try {
+        cur.field("message")?.field("content")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if content.trim().is_empty() {
+        .None
+    } else {
+        .Some(content)
+    }
+}
+
+/// Transcription responses (OpenAI /v1/audio/transcriptions, ElevenLabs STT): .text
+pub fn json_transcript_text(raw: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let text = try {
+        cur.field("text")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if text.trim().is_empty() {
+        .None
+    } else {
+        .Some(text)
+    }
+}
+
+/// Deepgram /v1/listen: results.channels[0].alternatives[0].transcript
+pub fn json_deepgram_transcript(raw: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let text = try {
+        cur.field("results")?.field("channels")?.index(0)?.field("alternatives")?.index(0)?.field("transcript")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if text.trim().is_empty() {
+        .None
+    } else {
+        .Some(text)
+    }
+}
+
+/// ElevenLabs /v1/voices/add: voice_id
+pub fn json_voice_id(raw: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let id = try {
+        cur.field("voice_id")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if id.trim().is_empty() {
+        .None
+    } else {
+        .Some(id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal curl runners
+// ---------------------------------------------------------------------------
+
+fn temp_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("TEMP") ?? "."
+}
+
+/// Write the headers to a temporary -K config file and return its path, or None
+/// when there are no headers. The caller must remove the file when done.
+fn write_k_file(temp: str, name: str, headers: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if headers.is_empty() {
+        return .None
+    }
+    let path = "${temp}\\${name}"
+    let content = build_k_file(headers)
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(content))?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(path)
+}
+
+fn remove_quiet(path: Option<str>) needs { std.sys.Fs } {
+    match path {
+        .Some(p) => {
+            try { std.sys.Fs.remove(p)? } catch { std.sys.IoError { .. } => {} }
+        }
+        .None => {}
+    }
+}
+
+/// Run curl.exe with the base args (plus -s -S -m and an optional -K file) and
+/// return stdout when the exit code is 0, else None.
+fn curl_run(base_args: Vec<str>, timeout_s: u64, kfile: Option<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl.exe")
+    cmd.args.push("-s")
+    cmd.args.push("-S")
+    cmd.args.push("-m")
+    cmd.args.push(std.text.show(timeout_s))
+    match kfile {
+        .Some(k) => {
+            cmd.args.push("-K")
+            cmd.args.push(k.clone())
+        }
+        .None => {}
+    }
+    for a in base_args {
+        cmd.args.push(a.clone())
+    }
+    let outp = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let ok_status = match outp.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok_status {
+        return .None
+    }
+    .Some(outp.stdout)
+}
+
+// ---------------------------------------------------------------------------
+// Public transport
+// ---------------------------------------------------------------------------
+
+/// POST a JSON body to an HTTP endpoint with curl.exe and return the response
+/// body. Backwards-compatible: Content-Type via -H, body via --data-binary, no
+/// -K file. Returns None if curl is missing, fails, or exits non-zero.
+pub fn http_post_json(url: str, body: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let temp = temp_dir()
+    let path = "${temp}\\skytr_http_req.json"
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(body))?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let cmd = std.sys.command("curl.exe")
+    cmd.args.push("-s")
+    cmd.args.push("-S")
+    cmd.args.push("-m")
+    cmd.args.push(std.text.show(timeout_s))
+    cmd.args.push("-H")
+    cmd.args.push("Content-Type: application/json")
+    cmd.args.push("--data-binary")
+    cmd.args.push("@${path}")
+    cmd.args.push(url.clone())
+    let outp = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let ok_status = match outp.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok_status {
+        return .None
+    }
+    .Some(outp.stdout)
+}
+
+/// POST a JSON body with extra "Name: value" headers. All headers go through a
+/// temporary -K config file so secrets (API keys) never appear in argv; the file
+/// is removed right after the call. --fail makes HTTP >= 400 return None.
+pub fn http_post_json_h(url: str, body: str, timeout_s: u64, headers: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let temp = temp_dir()
+    let body_path = "${temp}\\skytr_http_req.json"
+    try {
+        std.sys.Fs.write(body_path, std.bytes.of_str(body))?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let kfile = write_k_file(temp, "skytr_http_headers.k", headers)
+    let args: Vec<str> = []
+    args.push("-f")
+    args.push("--data-binary")
+    args.push("@${body_path}")
+    args.push(url.clone())
+    let result = curl_run(args, timeout_s, kfile)
+    remove_quiet(kfile)
+    result
+}
+
+/// POST multipart/form-data with text fields and an optional file field. Used by
+/// ASR (openai_asr, elevenlabs_asr) and cloning (elevenlabs_clone). fields are
+/// (name, value) pairs; file_field is (name, path, content_type) with an empty
+/// content_type omitting the `;type=` part. Headers go through -K.
+pub fn http_post_multipart(url: str, fields: Vec<(str, str)>, file_field: Option<(str, str, str)>, timeout_s: u64, headers: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let temp = temp_dir()
+    let kfile = write_k_file(temp, "skytr_http_headers.k", headers)
+    let args: Vec<str> = []
+    args.push("-f")
+    for f in fields {
+        args.push("-F")
+        args.push("${f.0}=${f.1}")
+    }
+    match file_field {
+        .Some(ff) => {
+            let path_slash = to_forward_slashes(ff.1)
+            let spec = if ff.2.is_empty() {
+                "${ff.0}=@${path_slash}"
+            } else {
+                "${ff.0}=@${path_slash};type=${ff.2}"
+            }
+            args.push("-F")
+            args.push(spec)
+        }
+        .None => {}
+    }
+    args.push(url.clone())
+    let result = curl_run(args, timeout_s, kfile)
+    remove_quiet(kfile)
+    result
+}
+
+/// POST raw binary from a file with a Content-Type header (Deepgram raw audio).
+/// headers carries the auth; Content-Type is prepended automatically.
+pub fn http_post_binary(url: str, data_path: str, content_type: str, timeout_s: u64, headers: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let temp = temp_dir()
+    let all_headers: Vec<str> = []
+    all_headers.push("Content-Type: ${content_type}")
+    for h in headers {
+        all_headers.push(h.clone())
+    }
+    let kfile = write_k_file(temp, "skytr_http_headers.k", all_headers)
+    let path_slash = to_forward_slashes(data_path)
+    let args: Vec<str> = []
+    args.push("-f")
+    args.push("--data-binary")
+    args.push("@${path_slash}")
+    args.push(url.clone())
+    let result = curl_run(args, timeout_s, kfile)
+    remove_quiet(kfile)
+    result
+}
+
+/// POST a JSON body and write the binary response to out_path (TTS audio).
+/// Returns None on transport failure or HTTP >= 400 (--fail); on success the
+/// audio file is at out_path and stdout (empty) is returned as Some.
+pub fn http_post_file(url: str, body: str, out_path: str, timeout_s: u64, headers: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let temp = temp_dir()
+    let body_path = "${temp}\\skytr_http_req.json"
+    try {
+        std.sys.Fs.write(body_path, std.bytes.of_str(body))?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let kfile = write_k_file(temp, "skytr_http_headers.k", headers)
+    let args: Vec<str> = []
+    args.push("-f")
+    args.push("--data-binary")
+    args.push("@${body_path}")
+    args.push("-o")
+    args.push(out_path.clone())
+    args.push(url.clone())
+    let result = curl_run(args, timeout_s, kfile)
+    remove_quiet(kfile)
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pure helpers)
+// ---------------------------------------------------------------------------
+
+test "curl_k_escape doubles backslash and prefixes quote" {
+    assert curl_k_escape("a\\b") == "a\\\\b"
+    assert curl_k_escape("a\"b") == "a\\\"b"
+    assert curl_k_escape("plain text") == "plain text"
+    assert curl_k_escape("Bearer abc-123_XY.z") == "Bearer abc-123_XY.z"
+}
+
+test "to_forward_slashes converts backslashes" {
+    assert to_forward_slashes("C:\\Users\\file.wav") == "C:/Users/file.wav"
+    assert to_forward_slashes("already/slash") == "already/slash"
+}
+
+test "join_url appends path and avoids duplication" {
+    assert join_url("https://api.openai.com/v1", "chat/completions") == "https://api.openai.com/v1/chat/completions"
+    assert join_url("https://api.openai.com/v1/chat/completions", "chat/completions") == "https://api.openai.com/v1/chat/completions"
+    assert join_url("http://127.0.0.1:11435", "/api/chat") == "http://127.0.0.1:11435/api/chat"
+    assert join_url("http://127.0.0.1:11435/", "api/chat") == "http://127.0.0.1:11435/api/chat"
+    assert join_url("https://api.anthropic.com", "v1/messages") == "https://api.anthropic.com/v1/messages"
+}
+
+test "build_k_file emits one quoted header line per header" {
+    let k = build_k_file(["Content-Type: application/json", "Authorization: Bearer abc"])
+    assert k.contains("header = \"Content-Type: application/json\"")
+    assert k.contains("header = \"Authorization: Bearer abc\"")
+}
+
+test "json_openai_content extracts choices[0].message.content" {
+    let raw = "{\"choices\":[{\"message\":{\"content\":\"Hola mundo\"}}]}"
+    match json_openai_content(raw) {
+        .Some(s) => assert s == "Hola mundo",
+        .None => assert false
+    }
+    let empty = "{\"choices\":[{\"message\":{\"content\":\"  \"}}]}"
+    assert match json_openai_content(empty) { .None => true, .Some(_) => false }
+    assert match json_openai_content("not json") { .None => true, .Some(_) => false }
+}
+
+test "json_anthropic_content extracts content[0].text" {
+    let raw = "{\"content\":[{\"type\":\"text\",\"text\":\"hola\"}]}"
+    match json_anthropic_content(raw) {
+        .Some(s) => assert s == "hola",
+        .None => assert false
+    }
+}
+
+test "json_ollama_content extracts message.content" {
+    let raw = "{\"message\":{\"role\":\"assistant\",\"content\":\"Traducción\"}}"
+    match json_ollama_content(raw) {
+        .Some(s) => assert s == "Traducción",
+        .None => assert false
+    }
+}
+
+test "json_transcript_text extracts .text" {
+    let raw = "{\"text\":\"hola mundo\",\"language\":\"es\"}"
+    match json_transcript_text(raw) {
+        .Some(s) => assert s == "hola mundo",
+        .None => assert false
+    }
+}
+
+test "json_deepgram_transcript extracts nested transcript" {
+    let raw = "{\"results\":{\"channels\":[{\"alternatives\":[{\"transcript\":\"hola\"}]}]}}"
+    match json_deepgram_transcript(raw) {
+        .Some(s) => assert s == "hola",
+        .None => assert false
+    }
+}
+
+test "json_voice_id extracts voice_id" {
+    let raw = "{\"voice_id\":\"abc123\",\"name\":\"MiVoz\"}"
+    match json_voice_id(raw) {
+        .Some(s) => assert s == "abc123",
+        .None => assert false
+    }
+}
