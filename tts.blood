@@ -1,0 +1,342 @@
+// TTS and voice-cloning engine adapters (S6): `skytr tts` and `skytr clone`.
+// Remote engines write binary audio to a file through http.blood; tts_process
+// runs a user-configured wrapper (local clone engines like Qwen3-TTS/CosyVoice3/
+// VoxCPM2 fit there; no model weights ship with this repo). API keys are read
+// from the environment at call time (api_key_env NAME in the profile).
+namespace blood_sky_translate
+
+/// OpenAI /v1/audio/speech body.
+pub fn openai_tts_body(model: str, text: str, voice: str) -> str {
+    let out = "{\"model\":\""
+    out.push(json_escape(model))
+    out.push("\",\"input\":\"")
+    out.push(json_escape(text))
+    out.push("\",\"voice\":\"")
+    out.push(json_escape(voice))
+    out.push("\",\"response_format\":\"wav\"}")
+    out
+}
+
+/// ElevenLabs text-to-speech endpoint for one voice.
+pub fn elevenlabs_tts_url(base: str, voice: str) -> str {
+    join_url(base, "v1/text-to-speech/${voice}")
+}
+
+/// ElevenLabs text-to-speech body.
+pub fn elevenlabs_tts_body(model: str, text: str) -> str {
+    let out = "{\"text\":\""
+    out.push(json_escape(text))
+    out.push("\",\"model_id\":\"")
+    out.push(json_escape(model))
+    out.push("\"}")
+    out
+}
+
+/// Cartesia /tts/bytes body (44.1 kHz 16-bit mono PCM WAV container).
+pub fn cartesia_tts_body(model: str, text: str, voice: str) -> str {
+    let out = "{\"model_id\":\""
+    out.push(json_escape(model))
+    out.push("\",\"transcript\":\"")
+    out.push(json_escape(text))
+    out.push("\",\"voice\":{\"mode\":\"id\",\"id\":\"")
+    out.push(json_escape(voice))
+    out.push("\"},\"output_format\":{\"container\":\"wav\",\"encoding\":\"pcm_s16le\",\"sample_rate\":44100}}")
+    out
+}
+
+/// One tts_process argv entry with placeholders expanded. A `{ref}` entry whose
+/// reference clip is empty is dropped by the caller (see tts_process_args).
+pub fn tts_template_arg(t: str, text: str, out: str, ref: str, lang: str, model: str) -> str {
+    let outv = t.replace("{text}", text)
+    outv = outv.replace("{out}", out)
+    outv = outv.replace("{ref}", ref)
+    outv = outv.replace("{lang}", lang)
+    outv = outv.replace("{model}", model)
+    outv
+}
+
+/// Expanded tts_process args: an entry that is exactly `{ref}` is skipped when
+/// there is no reference clip, so engines that require --ref get it and those
+/// that do not are unaffected.
+pub fn tts_process_args(p: EngineProfile, text: str, out: str, ref: str, lang: str) -> Vec<str> {
+    let model = match p.model {
+        .Some(m) => m.clone(),
+        .None => "",
+    }
+    let args: Vec<str> = []
+    for a in p.args {
+        if a == "{ref}" && ref.is_empty() {
+            continue
+        }
+        args.push(tts_template_arg(a, text, out, ref, lang, model))
+    }
+    args
+}
+
+/// One-shot warning for TTS engine configuration problems. None when usable.
+pub fn tts_engine_warning(p: EngineProfile, voice: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if p.adapter == "tts_process" {
+        match p.command {
+            .None => {}
+            .Some(_) => return .None,
+        }
+        let w = "warning: engine '${p.name}' (tts_process) has no command in its profile; TTS will fail"
+        return .Some(w)
+    }
+    let needs_key = p.adapter == "openai_tts" || p.adapter == "elevenlabs_tts" || p.adapter == "cartesia_tts"
+    if needs_key {
+        match voice {
+            .Some(_) => {}
+            .None => {
+                let w = "warning: engine '${p.name}' (${p.adapter}) has no voice (profile voice or --voice); TTS will fail"
+                return .Some(w)
+            }
+        }
+        match p.api_key_env {
+            .None => {}
+            .Some(name) => {
+                match engine_api_key(p) {
+                    .Some(_) => {}
+                    .None => {
+                        let w = "warning: API key for engine '${p.name}' is missing or empty (variable $name); TTS will fail"
+                        return .Some(w)
+                    }
+                }
+            }
+        }
+        if p.api_key_env.is_none() {
+            let w = "warning: engine '${p.name}' (${p.adapter}) has no api_key_env in its profile; TTS will fail"
+            return .Some(w)
+        }
+    }
+    .None
+}
+
+/// Run a tts_process (or any process) engine: expand the args template with
+/// {text}/{out}/{ref}/{model}/{lang}; success is exit 0 (the wrapper writes the
+/// audio to {out}; the caller verifies the file).
+fn tts_process_run(p: EngineProfile, text: str, out_path: str, ref: str, lang: str, timeout_s: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd_path = match p.command {
+        .Some(c) => c.clone(),
+        .None => return .None,
+    }
+    let cmd = std.sys.command(cmd_path)
+    cmd.timeout_ns = timeout_s * 1000000000
+    let argv = tts_process_args(p, text, out_path, ref, lang)
+    let n = argv.len()
+    let i: u64 = 0
+    while i < n {
+        match argv.get_cloned(i) {
+            .Some(a) => {
+                cmd.args.push(a)
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let outp = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let ok = match outp.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok {
+        return .None
+    }
+    .Some(outp.stdout)
+}
+
+/// Synthesize `text` to `out_path` with the TTS engine described by the profile.
+/// voice overrides the profile voice. None when the engine cannot be used or the
+/// synthesis fails; on success the audio file is at out_path.
+pub fn tts_synthesize(p: EngineProfile, text: str, out_path: str, voice: Option<str>, ref: str, lang: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if p.adapter == "tts_process" {
+        return tts_process_run(p, text, out_path, ref, lang, timeout_s)
+    }
+    let v = match voice {
+        .Some(vv) => vv,
+        .None => match p.voice {
+            .Some(pv) => pv,
+            .None => return .None,
+        },
+    }
+    let base = match p.url {
+        .Some(u) => u.clone(),
+        .None => return .None,
+    }
+    let model = match p.model {
+        .Some(m) => m.clone(),
+        .None => "",
+    }
+    if p.adapter == "openai_tts" {
+        let key = match engine_api_key(p) {
+            .Some(k) => k,
+            .None => return .None,
+        }
+        let url = join_url(base, "audio/speech")
+        let body = openai_tts_body(model, text, v)
+        let headers: Vec<str> = []
+        headers.push("Authorization: Bearer ${key}")
+        return http_post_file(url, body, out_path, timeout_s, headers)
+    }
+    if p.adapter == "elevenlabs_tts" {
+        let key = match engine_api_key(p) {
+            .Some(k) => k,
+            .None => return .None,
+        }
+        let url = elevenlabs_tts_url(base, v)
+        let body = elevenlabs_tts_body(model, text)
+        let headers: Vec<str> = []
+        headers.push("xi-api-key: ${key}")
+        return http_post_file(url, body, out_path, timeout_s, headers)
+    }
+    if p.adapter == "cartesia_tts" {
+        let key = match engine_api_key(p) {
+            .Some(k) => k,
+            .None => return .None,
+        }
+        let url = join_url(base, "tts/bytes")
+        let body = cartesia_tts_body(model, text, v)
+        let headers: Vec<str> = []
+        headers.push("X-API-Key: ${key}")
+        headers.push("Cartesia-Version: 2024-10-01")
+        return http_post_file(url, body, out_path, timeout_s, headers)
+    }
+    .None
+}
+
+/// ElevenLabs voice cloning: POST /v1/voices/add with the reference clip; returns
+/// the new voice_id.
+pub fn elevenlabs_clone_call(p: EngineProfile, ref_path: str, name: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let key = match engine_api_key(p) {
+        .Some(k) => k,
+        .None => return .None,
+    }
+    let base = match p.url {
+        .Some(u) => u.clone(),
+        .None => return .None,
+    }
+    let url = join_url(base, "v1/voices/add")
+    let fields: Vec<(str, str)> = []
+    fields.push(("name", name.clone()))
+    let headers: Vec<str> = []
+    headers.push("xi-api-key: ${key}")
+    let file_field: Option<(str, str, str)> = .Some(("files", ref_path.clone(), ""))
+    let raw = http_post_multipart(url, fields, file_field, timeout_s, headers)
+    match raw {
+        .Some(s) => json_voice_id(s),
+        .None => .None,
+    }
+}
+
+/// One-shot warning for cloning engines (ElevenLabs needs an API key).
+pub fn clone_engine_warning(p: EngineProfile) -> Option<str> needs { std.sys.Env } {
+    if p.adapter != "elevenlabs_clone" {
+        return .None
+    }
+    match p.api_key_env {
+        .None => {}
+        .Some(name) => {
+            match engine_api_key(p) {
+                .Some(_) => return .None,
+                .None => {}
+            }
+            let w = "warning: API key for cloning engine '${p.name}' is missing or empty (variable $name); clone will fail"
+            return .Some(w)
+        }
+    }
+    let w = "warning: cloning engine '${p.name}' has no api_key_env in its profile; clone will fail"
+    return .Some(w)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "openai_tts_body embeds model, input, voice and wav format" {
+    let b = openai_tts_body("gpt-4o-mini-tts", "Hola mundo", "alloy")
+    assert b.contains("\"model\":\"gpt-4o-mini-tts\"")
+    assert b.contains("\"input\":\"Hola mundo\"")
+    assert b.contains("\"voice\":\"alloy\"")
+    assert b.contains("\"response_format\":\"wav\"")
+}
+
+test "elevenlabs_tts_url and body" {
+    assert elevenlabs_tts_url("https://api.elevenlabs.io", "abc123") == "https://api.elevenlabs.io/v1/text-to-speech/abc123"
+    let b = elevenlabs_tts_body("eleven_multilingual_v2", "hola")
+    assert b.contains("\"text\":\"hola\"")
+    assert b.contains("\"model_id\":\"eleven_multilingual_v2\"")
+}
+
+test "cartesia_tts_body carries voice id and 44.1k pcm format" {
+    let b = cartesia_tts_body("sonic-2", "hola", "voz-1")
+    assert b.contains("\"model_id\":\"sonic-2\"")
+    assert b.contains("\"transcript\":\"hola\"")
+    assert b.contains("\"voice\":{\"mode\":\"id\",\"id\":\"voz-1\"}")
+    assert b.contains("\"sample_rate\":44100")
+}
+
+test "tts_template_arg expands placeholders" {
+    assert tts_template_arg("--text", "hola", "out.wav", "", "es", "m1") == "--text"
+    assert tts_template_arg("{text}", "hola", "out.wav", "", "es", "") == "hola"
+    assert tts_template_arg("{out}", "hola", "out.wav", "", "es", "") == "out.wav"
+    assert tts_template_arg("{ref}", "hola", "out.wav", "ref.wav", "es", "") == "ref.wav"
+    assert tts_template_arg("{lang}", "hola", "out.wav", "", "es", "") == "es"
+    assert tts_template_arg("{model}", "hola", "out.wav", "", "", "m1") == "m1"
+}
+
+test "tts_process_args drops an exact {ref} entry when there is no clip" {
+    let with_ref = EngineProfile { name: "t", adapter: "tts_process", url: .None, model: .Some("m1"), api_key_env: .None, voice: .None, command: .Some("run.ps1"), args: ["--text", "{text}", "--out", "{out}", "--ref", "{ref}", "--lang", "{lang}"] }
+    let a1 = tts_process_args(with_ref, "hola", "out.wav", "ref.wav", "es")
+    assert a1.len() == 8
+    let a2 = tts_process_args(with_ref, "hola", "out.wav", "", "es")
+    assert a2.len() == 7
+    assert a2[4] == "--ref"
+    assert a2[5] == "--lang"
+    assert a2[6] == "es"
+}
+
+test "tts_engine_warning covers command, voice and key" {
+    provide { std.sys.Host } {
+        let tp_nocmd = EngineProfile { name: "t", adapter: "tts_process", url: .None, model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert tts_engine_warning(tp_nocmd, .None).is_some()
+        let tp_cmd = EngineProfile { name: "t", adapter: "tts_process", url: .None, model: .None, api_key_env: .None, voice: .None, command: .Some("run.ps1"), args: ["{text}"] }
+        assert tts_engine_warning(tp_cmd, .None).is_none()
+        let oai_novoice = EngineProfile { name: "oai", adapter: "openai_tts", url: .Some("https://api.openai.com/v1"), model: .None, api_key_env: .Some("OPENAI_API_KEY"), voice: .None, command: .None, args: [] }
+        let w = tts_engine_warning(oai_novoice, .None)
+        assert w.is_some()
+        let ws = w.unwrap_or("none")
+        assert ws.contains("voice")
+        let oai_voice = EngineProfile { name: "oai", adapter: "openai_tts", url: .Some("https://api.openai.com/v1"), model: .None, api_key_env: .Some("SKYTR_TEST_UNSET_VAR"), voice: .Some("alloy"), command: .None, args: [] }
+        let w2 = tts_engine_warning(oai_voice, .Some("alloy"))
+        assert w2.is_some()
+        let ws2 = w2.unwrap_or("none")
+        assert ws2.contains("SKYTR_TEST_UNSET_VAR")
+    }
+}
+
+test "tts_synthesize refuses unknown adapters without network" {
+    provide { std.sys.Host } {
+        let p = EngineProfile { name: "x", adapter: "nope", url: .Some("http://127.0.0.1:1"), model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert tts_synthesize(p, "hola", "out.wav", .None, "", "es", 1).is_none()
+        let p2 = EngineProfile { name: "x", adapter: "openai_tts", url: .Some("http://127.0.0.1:1"), model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert tts_synthesize(p2, "hola", "out.wav", .None, "", "es", 1).is_none()
+    }
+}
+
+test "clone_engine_warning fires for cloning engines without a usable key" {
+    provide { std.sys.Host } {
+        let other = EngineProfile { name: "x", adapter: "openai_chat", url: .None, model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert clone_engine_warning(other).is_none()
+        let cl = EngineProfile { name: "el", adapter: "elevenlabs_clone", url: .Some("https://api.elevenlabs.io"), model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert clone_engine_warning(cl).is_some()
+        let cl2 = EngineProfile { name: "el", adapter: "elevenlabs_clone", url: .Some("https://api.elevenlabs.io"), model: .None, api_key_env: .Some("SKYTR_TEST_UNSET_VAR"), voice: .None, command: .None, args: [] }
+        let w = clone_engine_warning(cl2)
+        assert w.is_some()
+        let ws = w.unwrap_or("none")
+        assert ws.contains("SKYTR_TEST_UNSET_VAR")
+    }
+}

@@ -255,6 +255,14 @@ pub fn profile_lookup(c: EnginesConfig, name: str) -> Option<EngineProfile> {
     }
 }
 
+/// Owned copy of a profile's voice (None when the profile sets none).
+pub fn profile_voice(p: EngineProfile) -> Option<str> {
+    match p.voice {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
 /// Resolve the engine for one capability. Order (S1):
 /// 1. legacy direct override (--bridge/--model for chat, --d1 for decide);
 /// 2. CLI flag profile (--chat/--decide/--asr/--tts/--clone), if it serves the slot;

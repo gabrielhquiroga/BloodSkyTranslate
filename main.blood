@@ -9,7 +9,7 @@ fn err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-const VALUE_FLAGS: [str; 25] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide", "--asr"]
+const VALUE_FLAGS: [str; 29] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide", "--asr", "--tts", "--clone", "--voice", "--ref"]
 
 fn has_flag(args: Vec<str>, name: str) -> bool {
     for a in args {
@@ -84,6 +84,9 @@ fn usage() needs { std.sys.Stdio } {
     out("  glossary <glossary.tsv> <term> [--limit N]    look up an official game term\n")
     out("  engines list|test <name> [--engines path]     show profiles or smoke-test a chat engine (never shows keys)\n")
     out("  asr <audio> [--asr NAME] [--lang es] [-o out.txt]   transcribe audio with the configured ASR engine\n")
+    out("  tts --text <t> --out <file> [--tts NAME] [--voice v] [--ref clip] [--lang es]\n")
+    out("                                               synthesize audio with the configured TTS engine\n")
+    out("  clone --ref <audio> [--name n] [--clone NAME]   commercial voice cloning; prints voice_id\n")
     out("  translate --lines <l.tsv> [-o out.tsv] [--glossary glossary.tsv] [--bridge URL]\n")
     out("            [--model NAME] [--chat NAME] [--limit N] [--no-llm] [--max-chunk N]\n")
     out("            [--d1 URL] [--decide NAME] [--d1-min-conf 0.55] [--no-d1]\n")
@@ -701,6 +704,102 @@ fn resolve_decide_engine(args: Vec<str>) -> Option<EngineProfile> needs { std.sy
     }
 }
 
+fn cmd_tts(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let text = arg_val(args, "--text") ?? ""
+    if text.is_empty() {
+        err("tts: need --text <text>\n")
+        return 1
+    }
+    let outp = arg_val(args, "-o") ?? (arg_val(args, "--out") ?? (arg_val(args, "--output") ?? ""))
+    if outp.is_empty() {
+        err("tts: need --out <file>\n")
+        return 1
+    }
+    let lang = arg_val(args, "--lang") ?? "auto"
+    let ref = arg_val(args, "--ref") ?? ""
+    if !ref.is_empty() {
+        let exists = try { std.sys.Fs.exists(ref)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            err("tts: reference clip not found: $ref\n")
+            return 1
+        }
+    }
+    let legacy = LegacyOverrides { bridge: .None, model: .None, d1: .None }
+    let cfg = engines_from_args(args)
+    let engine = match resolve_engine(cfg, "tts", arg_val(args, "--tts"), legacy) {
+        .Some(e) => e,
+        .None => {
+            err("tts: no TTS engine configured (use --tts <name> or defaults.tts in engines.json)\n")
+            return 1
+        }
+    }
+    let voice = match arg_val(args, "--voice") {
+        .Some(v) => {
+            let q: Option<str> = .Some(v)
+            q
+        }
+        .None => profile_voice(engine),
+    }
+    match tts_engine_warning(engine, voice) {
+        .Some(w) => err("${w}\n"),
+        .None => {}
+    }
+    let ok = match tts_synthesize(engine, text, outp, voice, ref, lang, 300) {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !ok {
+        err("tts: engine '${engine.name}' failed (check text, out, voice, ref, url, model and api_key_env)\n")
+        return 1
+    }
+    let exists = try { std.sys.Fs.exists(outp)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        err("tts: engine '${engine.name}' produced no file at $outp\n")
+        return 1
+    }
+    out("written: $outp\n")
+    0
+}
+
+fn cmd_clone(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let pos = positionals(args)
+    let from_pos = if pos.len() >= 1 { pos[0].clone() } else { "" }
+    let ref = arg_val(args, "--ref") ?? from_pos
+    if ref.is_empty() {
+        err("clone: need --ref <audio> (reference clip)\n")
+        return 1
+    }
+    let exists = try { std.sys.Fs.exists(ref)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        err("clone: reference clip not found: $ref\n")
+        return 1
+    }
+    let name = arg_val(args, "--name") ?? "skytr-es-voice"
+    let legacy = LegacyOverrides { bridge: .None, model: .None, d1: .None }
+    let cfg = engines_from_args(args)
+    let engine = match resolve_engine(cfg, "clone", arg_val(args, "--clone"), legacy) {
+        .Some(e) => e,
+        .None => {
+            err("clone: no cloning engine configured (use --clone <name> or defaults.clone in engines.json)\n")
+            return 1
+        }
+    }
+    match clone_engine_warning(engine) {
+        .Some(w) => err("${w}\n"),
+        .None => {}
+    }
+    let vid = match elevenlabs_clone_call(engine, ref, name, 120) {
+        .Some(v) => v,
+        .None => {
+            err("clone: engine '${engine.name}' failed (check ref, url and api_key_env)\n")
+            return 1
+        }
+    }
+    out("voice_id: $vid\n")
+    out("use it as voice in a TTS profile (or --voice $vid with skytr tts)\n")
+    0
+}
+
 fn cmd_asr(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let pos = positionals(args)
     if pos.len() < 1 {
@@ -1008,6 +1107,10 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         cmd_engines(args)
     } else if cmd == "asr" {
         cmd_asr(args)
+    } else if cmd == "tts" {
+        cmd_tts(args)
+    } else if cmd == "clone" {
+        cmd_clone(args)
     } else if cmd == "help" || cmd == "-h" || cmd == "--help" {
         usage()
         0
