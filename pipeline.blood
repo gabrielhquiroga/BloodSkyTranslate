@@ -101,15 +101,16 @@ pub const D1_MAX_TEXT_LEN: u64 = 400
 ///  0. pure Papyrus code lines (protected keywords/functions only) are marked `code` and
 ///     never reach any model
 ///  1. exact official glossary hit -> status `glossary`
-///  2. short lines get a d1 decision model opinion; confident keep/identifier/already_spanish/gibberish
-///     outcomes are marked `keep` / `skip` / `already_es` and never reach the LLM
+///  2. short lines get a decision engine opinion (systemone d1 or any chat adapter);
+///     confident keep/identifier/already_spanish/gibberish outcomes are marked
+///     `keep` / `skip` / `already_es` and never reach the LLM
 ///  3. the rest go to the LLM (chunked + QA) -> status `llm`
 /// Saves progress to `out_path` every 25 processed lines and at the end.
-pub fn translate_lines(mut lines: Vec<Line>, glossary: Map<str, str>, engine: EngineProfile, limit: u64, no_llm: bool, max_chunk: u64, d1_url: str, d1_min_conf: f64, use_d1: bool, out_path: str) -> TranslateStats needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+pub fn translate_lines(mut lines: Vec<Line>, glossary: Map<str, str>, engine: EngineProfile, limit: u64, no_llm: bool, max_chunk: u64, decide_engine: EngineProfile, d1_min_conf: f64, use_d1: bool, out_path: str) -> TranslateStats needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let stats = TranslateStats { glossary: 0, code: 0, filtered: 0, llm: 0, failed: 0, pending: 0 }
     let processed: u64 = 0
     let since_save: u64 = 0
-    let d1_active = use_d1 && !d1_url.is_empty()
+    let d1_active = use_d1
     let i: u64 = 0
     while i < lines.len() {
         if lines[i].status != "todo" {
@@ -136,7 +137,7 @@ pub fn translate_lines(mut lines: Vec<Line>, glossary: Map<str, str>, engine: En
                     let trimmed = src.trim()
                     let handled = false
                     if d1_active && trimmed.len() <= D1_MAX_TEXT_LEN {
-                        match d1_classify(d1_url, trimmed, 30) {
+                        match decide_classify(decide_engine, trimmed, 30) {
                             .Some(dec) => {
                                 if decision_skips(dec.action, dec.confidence, d1_min_conf) {
                                     lines[i].status = skip_status(dec.action)
@@ -147,7 +148,7 @@ pub fn translate_lines(mut lines: Vec<Line>, glossary: Map<str, str>, engine: En
                             }
                             .None => {
                                 d1_active = false
-                                std.sys.Stdio.eprintln("warning: decision model unavailable at ${d1_url}; continuing without pre-filter")
+                                std.sys.Stdio.eprintln("warning: decision engine '${decide_engine.name}' unavailable; continuing without pre-filter")
                             }
                         }
                     }

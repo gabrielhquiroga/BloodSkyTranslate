@@ -80,6 +80,96 @@ pub fn decision_skips(action: str, confidence: f64, min_conf: f64) -> bool {
     action != "translate" && confidence >= min_conf && !skip_status(action).is_empty()
 }
 
+/// Classification prompt for chat engines serving the decide slot (S4): the same
+/// five actions and kinds as the d1 questions, asking for a single JSON object.
+pub fn decide_prompt(text: str) -> str {
+    let out = "Clasifica el siguiente texto de un mod de Skyrim (Skyrim Special Edition) para un pipeline de traducción del ingles al espanol. Responde UN solo objeto JSON, sin texto extra, con esta forma: {\"action\":\"...\",\"kind\":\"...\",\"confidence\":0.0}\n"
+    out.push("action (elige UNA): translate | keep | identifier | already_spanish | gibberish\n")
+    out.push("- translate: texto en ingles que debe traducirse al espanol (dialogo, frases, preguntas, saludos, etiquetas de interfaz, menus, botones, mensajes, nombres o titulos de objetos, hechizos, lugares o misiones)\n")
+    out.push("- keep: nombre propio de persona o criatura (como Alvor, Farkas, Ysolda) que queda sin cambios en espanol\n")
+    out.push("- identifier: ID interno, editor ID, codigo, ruta de archivo, variable, material o token tecnico que no debe traducirse (como HairLineFemaleNord07, MGEFEnchantmentFire, aaDrinkAle)\n")
+    out.push("- already_spanish: texto ya escrito en espanol\n")
+    out.push("- gibberish: solo sonidos, grunidos, puntuacion o simbolos sin significado traducible\n")
+    out.push("kind (elige UNO): dialogue | interface | name | book | identifier | none\n")
+    out.push("confidence: numero entre 0.0 y 1.0 con tu confianza en la decision\n")
+    out.push("\nTexto:\n")
+    out.push(text)
+    out
+}
+
+/// Tolerant parse of a chat decide response: first `{` .. last `}` substring,
+/// then action/kind/confidence. Missing confidence defaults to 0.0 (which never
+/// skips). None when there is no JSON object or no action.
+pub fn parse_chat_decision(raw: str) -> Option<Decision> {
+    let n = raw.len()
+    let start = 0
+    let found_start = false
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == 123 {
+            start = i
+            found_start = true
+            break
+        }
+        i += 1
+    }
+    if !found_start {
+        return .None
+    }
+    let end = 0
+    let j = n
+    while j > start {
+        let b = raw.byte(j - 1)
+        if b == 125 {
+            end = j
+            break
+        }
+        j -= 1
+    }
+    if end <= start {
+        return .None
+    }
+    let obj = raw[start..end].clone()
+    let cur = std.json.Cursor.new(std.bytes.of_str(obj))
+    let dec = try {
+        let action = cur.opt_str("action")? ?? ""
+        let kind = cur.opt_str("kind")? ?? ""
+        let conf = cur.opt_f64("confidence")? ?? 0.0
+        Decision { action, kind, confidence: conf }
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if dec.action.is_empty() {
+        .None
+    } else {
+        .Some(dec)
+    }
+}
+
+/// Decide engine dispatch (S4): systemone_decide keeps the d1 client; any chat
+/// adapter classifies with decide_prompt + tolerant JSON parse. None for
+/// unknown adapters or transport failures.
+pub fn decide_classify(p: EngineProfile, text: str, timeout_s: u64) -> Option<Decision> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if p.adapter == "systemone_decide" {
+        let base = match p.url {
+            .Some(u) => u.clone(),
+            .None => return .None,
+        }
+        let url = join_url(base, "v1/systemone")
+        return d1_classify(url, text, timeout_s)
+    }
+    if p.adapter == "ollama_chat" || p.adapter == "openai_chat" || p.adapter == "anthropic_chat" {
+        let prompt = decide_prompt(text)
+        let raw = match chat_adapter_call(p, prompt, timeout_s) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        return parse_chat_decision(raw)
+    }
+    .None
+}
+
 test "d1 request body is valid JSON with both questions" {
     let b = d1_request_body("Hello \"world\"\nline2")
     assert b.contains("Hello \\\"world\\\"\\nline2")
@@ -122,4 +212,43 @@ test "parse d1 response rejects missing answers" {
     assert match bad2 { .None => true, .Some(_) => false }
     let bad3 = parse_d1_response("{\"answers\":{}}")
     assert match bad3 { .None => true, .Some(_) => false }
+}
+
+test "decide_prompt asks for the five actions and one JSON object" {
+    let p = decide_prompt("Hello there")
+    assert p.contains("translate | keep | identifier | already_spanish | gibberish")
+    assert p.contains("dialogue | interface | name | book | identifier | none")
+    assert p.contains("{\"action\":\"...\",\"kind\":\"...\",\"confidence\":0.0}")
+    assert p.contains("Hello there")
+}
+
+test "parse_chat_decision is tolerant around prose and defaults confidence" {
+    let clean = parse_chat_decision("{\"action\":\"identifier\",\"kind\":\"identifier\",\"confidence\":0.93}")
+    match clean {
+        .Some(d) => {
+            assert d.action == "identifier"
+            assert d.kind == "identifier"
+            assert d.confidence > 0.9
+            assert decision_skips(d.action, d.confidence, 0.55)
+        }
+        .None => assert false,
+    }
+    let wrapped = parse_chat_decision("Claro, mi decision es: {\"action\":\"keep\",\"kind\":\"name\"} espero ayude")
+    match wrapped {
+        .Some(d) => {
+            assert d.action == "keep"
+            assert d.confidence == 0.0
+            assert !decision_skips(d.action, d.confidence, 0.55)
+        }
+        .None => assert false,
+    }
+    assert match parse_chat_decision("no json here") { .None => true, .Some(_) => false }
+    assert match parse_chat_decision("{\"kind\":\"name\"}") { .None => true, .Some(_) => false }
+}
+
+test "decide_classify refuses unknown adapters without network" {
+    provide { std.sys.Host } {
+        let p = EngineProfile { name: "x", adapter: "whisper_local", url: .Some("http://127.0.0.1:1"), model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert decide_classify(p, "hola", 1).is_none()
+    }
 }

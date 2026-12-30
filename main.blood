@@ -9,7 +9,7 @@ fn err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-const VALUE_FLAGS: [str; 23] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat"]
+const VALUE_FLAGS: [str; 24] = ["-o", "--output", "--original", "--translated", "--lines", "--glossary", "--bridge", "--limit", "--max-chunk", "--show", "--model", "--bsa", "--game", "--strings-dir", "--out", "--d1", "--d1-min-conf", "--bsa-dir", "--plugin", "--lang", "--tsv", "--engines", "--chat", "--decide"]
 
 fn has_flag(args: Vec<str>, name: str) -> bool {
     for a in args {
@@ -77,7 +77,7 @@ fn usage() needs { std.sys.Stdio } {
     out("                                               extract official .strings/.dlstrings/.ilstrings tables (english+spanish, or --all)\n")
     out("  strings-find <plugin.esp>                    report localized flag and string tables/BSAs next to a plugin\n")
     out("  strings-translate <plugin.esp|dir> --out <dir> [--lang spanish] [--glossary g.tsv] [--tsv progress.tsv]\n")
-    out("            [--bridge URL] [--model NAME] [--chat NAME] [--limit N] [--no-llm] [--max-chunk N] [--d1 URL] [--d1-min-conf 0.55] [--no-d1]\n")
+    out("            [--bridge URL] [--model NAME] [--chat NAME] [--decide NAME] [--limit N] [--no-llm] [--max-chunk N] [--d1 URL] [--d1-min-conf 0.55] [--no-d1]\n")
     out("                                               translate a plugin's localized string tables (EN + official ES) into <stem>_<lang> tables\n")
     out("  bsa-extract <archive.bsa> <folder/file> --out <path>\n")
     out("                                               extract one file from a BSA (LZ4-compressed archives supported)\n")
@@ -85,7 +85,7 @@ fn usage() needs { std.sys.Stdio } {
     out("  engines list|test <name> [--engines path]     show profiles or smoke-test a chat engine (never shows keys)\n")
     out("  translate --lines <l.tsv> [-o out.tsv] [--glossary glossary.tsv] [--bridge URL]\n")
     out("            [--model NAME] [--chat NAME] [--limit N] [--no-llm] [--max-chunk N]\n")
-    out("            [--d1 URL] [--d1-min-conf 0.55] [--no-d1]\n")
+    out("            [--d1 URL] [--decide NAME] [--d1-min-conf 0.55] [--no-d1]\n")
     out("                                               AI pipeline: official glossary -> d1 filter -> LLM via Ollama/Basalt bridge\n")
 }
 
@@ -680,6 +680,26 @@ fn resolve_chat_engine(args: Vec<str>) -> Option<EngineProfile> needs { std.sys.
     }
 }
 
+/// Resolve the decision engine for the translate commands: legacy --d1 override,
+/// then --decide profile, then defaults, then the internal d1 default.
+fn resolve_decide_engine(args: Vec<str>) -> Option<EngineProfile> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let legacy = LegacyOverrides { bridge: arg_val(args, "--bridge"), model: arg_val(args, "--model"), d1: arg_val(args, "--d1") }
+    let cfg = engines_from_args(args)
+    match resolve_engine(cfg, "decide", arg_val(args, "--decide"), legacy) {
+        .Some(engine) => {
+            match chat_engine_warning(engine) {
+                .Some(w) => err("${w}\n"),
+                .None => {}
+            }
+            return .Some(engine)
+        }
+        .None => {
+            err("no decision engine available\n")
+            return .None
+        }
+    }
+}
+
 fn cmd_engines(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let pos = positionals(args)
     let sub = if pos.len() >= 1 { pos[0].clone() } else { "list" }
@@ -731,7 +751,20 @@ fn cmd_engines(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
                                 }
                             }
                         }
-                        err("engines test: adapter '${p.adapter}' has no test yet (decide arrives in T4)\n")
+                        if p.adapter == "systemone_decide" {
+                            let dec = decide_classify(p, "Start", 30)
+                            match dec {
+                                .Some(d) => {
+                                    out("action=${d.action} kind=${d.kind} conf=${std.text.show(d.confidence)}\n")
+                                    return 0
+                                }
+                                .None => {
+                                    err("decision engine '$name' did not answer (check url)\n")
+                                    return 1
+                                }
+                            }
+                        }
+                        err("engines test: adapter '${p.adapter}' has no test yet\n")
                         return 1
                     }
                 }
@@ -798,10 +831,13 @@ fn translate_with(args: Vec<str>, lpath: str) -> u8 needs { std.sys.Env, std.sys
     let limit: u64 = std.num.parse_u64(arg_val(args, "--limit") ?? "0") ?? 0
     let max_chunk: u64 = std.num.parse_u64(arg_val(args, "--max-chunk") ?? "1500") ?? 1500
     let no_llm = has_flag(args, "--no-llm")
-    let d1_url = arg_val(args, "--d1") ?? "http://127.0.0.1:8084/v1/systemone"
+    let decide_engine = match resolve_decide_engine(args) {
+        .Some(e) => e,
+        .None => return 1,
+    }
     let d1_min_conf: f64 = std.num.parse_f64(arg_val(args, "--d1-min-conf") ?? "0.55") ?? 0.55
     let use_d1 = !has_flag(args, "--no-d1")
-    let stats = translate_lines(mut lines, glossary, engine, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, outp)
+    let stats = translate_lines(mut lines, glossary, engine, limit, no_llm, max_chunk, decide_engine, d1_min_conf, use_d1, outp)
     out("glossary=${stats.glossary} code=${stats.code} filtered=${stats.filtered} llm=${stats.llm} failed=${stats.failed} pending=${stats.pending}\n")
     0
 }
@@ -833,12 +869,15 @@ fn cmd_strings_translate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
     let limit: u64 = std.num.parse_u64(arg_val(args, "--limit") ?? "0") ?? 0
     let max_chunk: u64 = std.num.parse_u64(arg_val(args, "--max-chunk") ?? "1500") ?? 1500
     let no_llm = has_flag(args, "--no-llm")
-    let d1_url = arg_val(args, "--d1") ?? "http://127.0.0.1:8084/v1/systemone"
+    let decide_engine = match resolve_decide_engine(args) {
+        .Some(e) => e,
+        .None => return 1,
+    }
     let d1_min_conf: f64 = std.num.parse_f64(arg_val(args, "--d1-min-conf") ?? "0.55") ?? 0.55
     let use_d1 = !has_flag(args, "--no-d1")
     let tsv = arg_val(args, "--tsv") ?? ""
     let r: StransOut = try {
-        strings_translate(src, outp, lang, glossary, engine, limit, no_llm, max_chunk, d1_url, d1_min_conf, use_d1, tsv)?
+        strings_translate(src, outp, lang, glossary, engine, limit, no_llm, max_chunk, decide_engine, d1_min_conf, use_d1, tsv)?
     } catch {
         std.sys.IoError { .. } => {
             err("strings-translate: I/O error reading the source string tables\n")
