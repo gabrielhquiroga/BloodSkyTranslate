@@ -6,6 +6,7 @@ Escrita en **Blood** (`anomalyco/blood`, probada con v0.0.28). Reemplaza al cami
 
 ## Estado
 
+- `v0.7.0` — auditoria de scripts `.pex`: `skytr audit --lines <l.tsv> [--mod-dir <dir> | --plugin <esp>] [--all]` parsea los scripts compilados del mod (sueltos y de sus BSA) y cruza los **literales de codigo** (tabla de strings, kind 2) contra el texto que la traduccion cambia (o contra todo el source con `--all`); reporta script, funcion, contexto (opcode: `CmpEq`, `Return`, `CallMethod:<name>`...) y la linea del ESP. Probado sobre USSEP: 1746 scripts, 3385 usos, 35 coincidencias en 0.4 s — separa el riesgo real (`bardsongsscript` compara `Instrument` contra `"Flute"/"Lute"/"Drum"` con `CmpEq`) del ruido (`Return` de nombres, `GotoState`/`playAnimation`). `RESULT: OK` (exit 0) / `RESULT: CHECK` (exit 1).
 - `v0.6.0` — base validada (feedback loop estilo EET, decisión del usuario 2026-12-30): `skytr promote --lines <l.tsv>` acumula las líneas resueltas (`status=llm` con target) en la base validada (TSV source→target, mismo formato que el glosario; dedupe por source en minúsculas, latest-wins, orden existente preservado). `translate`/`strings-translate` la consultan con `--base` (default `validated.tsv` del cwd): hit exacto → `status=base` sin llamada a modelo; base ausente o ilegible degrada a vacío. Además, el `engines.json` del cwd (gitignoreado) permite defaults personales: en la PC del usuario `defaults.decide: "d1"` deja el pre-filtro prendido por defecto sin cambiar el opt-in del producto.
 - `v0.5.1` — d1 opcional + tier determinista (decision del usuario, 2026-12-30): el motor de decisiones queda sin default interno (se activa con `--decide`/`--d1`/`defaults.decide`); lo que el juego ya mapea se resuelve sin modelos (glosario oficial + filtro de codigo + nuevo filtro español conservador `already_es`: >= 2 palabras funcion españolas y ninguna inglesa contraria). `translate` y `strings-translate` comparten el mismo `translate_lines`.
 - `v0.5.0` — capa de motores + modulo de dubbing:
@@ -44,6 +45,8 @@ Escrita en **Blood** (`anomalyco/blood`, probada con v0.0.28). Reemplaza al cami
 | `lz4.blood` | Decodificador LZ4 frame + block (formato de los BSA v105 comprimidos: `u32 tamano_original` + frame LZ4; el `size` del record es el tamano almacenado). |
 | `strings.blood` | Parser y serializador de `.strings` (zstring) y `.dlstrings`/`.ilstrings` (u32 len + bytes) (`parse_strings_table`/`write_strings_table`), emparejamiento EN/ES por ID, glosario oficial desde BSA/carpeta, lectura de tablas companion (`companion_table_rows`), y descubrimiento de tablas junto a un plugin (BSA con cualquier sufijo + carpeta `strings` suelta) y flag `Localized` del TES4. |
 | `glossary.blood` | Conversion del JSON historico (`skyrim-glossary.json`) a TSV deduplicado y lookup insensible a mayusculas/espacios; base validada del feedback loop (`pairs_from_tsv`, `collect_validated`, `merge_pairs`, `load_validated_base`). |
+| `pex.blood` | Parser de scripts compilados `.pex` (Skyrim SE v3.2, big-endian): header, tabla de strings, info de debug, objetos -> estados/funciones -> instrucciones; extrae los literales de codigo (valor kind 2) con su funcion y contexto (`CmpEq`, `Return`, `CallMethod:<nombre>`, ...). |
+| `audit.blood` | Auditoria de traduccion: indexa las lineas que la traduccion cambia y cruza los literales `.pex` (sueltos y de cada BSA del mod) contra ellas; helpers de listado de scripts/BSA y de match. |
 | `decide.blood` | Modelo de decisiones: cliente d1-2B nativo (`/v1/systemone`) y cualquier adapter de chat como decide (prompt de una sola pregunta JSON, parseo tolerante): `action` (translate / keep / identifier / already_spanish / gibberish) y `kind` (dialogue / interface / name / book / identifier / none). |
 | `http.blood` | Transporte HTTP generico (`curl.exe`): POST JSON con headers extra (archivo `-K` temporal en `%TEMP%` para que la API key no aparezca en argv), multipart, subida binaria y descarga binaria; armado de URL con/sin ruta de endpoint y extractores JSON por protocolo. |
 | `engines.blood` | Config de motores `engines.json`: perfiles (`name`, `adapter`, `url`, `model`, `api_key_env`, `voice`, `command`, `args`), mapeo adapter->capability, resolucion flag > `defaults.<cap>` > interno con los legacy `--bridge`/`--model`/`--d1` como override directo; nunca guarda keys. |
@@ -163,6 +166,18 @@ Detalles:
 - **Run**: inventario -> alineacion (se omite con warning si no hay motor ASR; `cached` si ya existe `aligned.tsv`) -> traduccion (motor chat por linea, texto ES con presupuesto de duracion ~1.2x palabras, `es.tsv` reanudable, saltea lineas `es=yes`) -> voz -> paquete. Falla temprano si no hay motor TTS. Sin `--es-voices` corre TTS plano (sin referencia).
 - Las dependencias externas salen solo por procesos configurados: `ffmpeg` (`--ffmpeg`), encoder (`--xwm-tool`) y scripts del usuario (`whisper_local`/`tts_process`).
 
+## Auditoria de scripts (`.pex`)
+
+`skytr audit --lines <l.tsv> [--mod-dir <dir> | --plugin <esp>] [--all]` responde a "¿algun script del mod depende de un texto que la traduccion cambia?":
+
+- Parsea cada `.pex` del mod (sueltos bajo la carpeta + todas las entradas `.pex` de sus `*.bsa`) y se queda con los **literales de codigo** (`kind 2`), con funcion y contexto: el opcode que los consume (`CmpEq`, `CmpLt`, ...), `Return`, o una llamada (`CallMethod:<nombre>`, `CallParent:<nombre>`, `CallStatic:<clase>.<nombre>`).
+- Cruza contra las lineas cuyo `target` difiere del `source` (lo que `patch` escribiria); con `--all` contra todo `source` (auditoria antes de traducir). Match exacto tras trim + minusculas ASCII.
+- Salida: una linea por coincidencia (`script.pex funcion [contexto] "literal" <= SIG FID CHAMP occ "source" -> "target"`) + resumen (`scripts= literal_uses= lines= matches= bad=`) + `RESULT: OK` (exit 0) / `RESULT: CHECK` (exit 1).
+
+Como leer el contexto: `CmpEq` con un valor que viene de `GetName()`/`GetDisplayName()` es riesgo real (el script compara contra el texto traducido); `Return('Whiterun')`, `GotoState('Blade')` y `playAnimation('Take')` son ruido tipico (nombre de display/estado/animacion que coincide por casualidad). En USSEP (1746 scripts) el audit encuentra el caso de los bardos: `bardsongsscript.pex` compara `Instrument` con `"Flute"`, `"Lute"` y `"Drum"` (los `FULL` de los instrumentos MISC se traducen).
+
+Limites: es un cruce de literales, no analisis de flujo (un script que lee `GetName()` de un form y lo compara contra *otro* form traducido sin literal no aparece); no lee scripts de masters ajenos; los `.pex` no se traducen.
+
 ## Uso
 
 Compilar (PowerShell):
@@ -197,6 +212,7 @@ skytr translate --lines <lines.tsv> [-o out.tsv] [--glossary glossary.tsv] [--ba
                 [--model NAME] [--chat NAME] [--decide NAME] [--limit N] [--no-llm] [--max-chunk N]
                 [--d1 URL] [--d1-min-conf 0.55] [--no-d1]
 skytr promote --lines <lines.tsv> [--base validated.tsv]   # acumula las lineas resueltas en la base validada (feedback loop)
+skytr audit --lines <l.tsv> [--mod-dir <dir> | --plugin <esp>] [--all]   # literales .pex vs texto traducido (riesgo de quest)
 skytr patch --original <orig.esp> --lines <l.tsv> --output <out.esp> [--fix-punct]
 skytr verify --original <a.esp> --translated <b.esp> [--show N]
 skytr bridge-test ["texto"] [--bridge URL] [--model M]   # diagnostico del puente LLM
@@ -284,7 +300,7 @@ Limitaciones conocidas:
 
 ```powershell
 blood check
-blood test            # 111 tests nativos (lines, esp, chunk, glossary, bridge, bsa, lz4, strings, decide, protect, strans, http, engines, chat, asr, tts, dub)
+blood test            # 117 tests nativos (lines, esp, chunk, glossary, pex, audit, bridge, bsa, lz4, strings, decide, protect, strans, http, engines, chat, asr, tts, dub)
 ```
 
 Los tests usan bytes sinteticos (BSA v105 normal y comprimido LZ4, tablas .strings/.dlstrings, FUZ/XWM, `engines.json`, MemFs para el scan de audio) y no requieren puentes ni plugins reales. Las pruebas manuales de integracion se hicieron contra USSEP 4.4.0 (19.255 campos, TSV de 7 columnas intacto), `Skyrim.esm` y `Update.esm` (localizados: extraccion con `sid` + `strings-translate` end-to-end con 0 discrepancias de formato), `Skyrim - Interface.bsa`, `Skyrim - Meshes0.bsa` (NIF comprimido extraido OK), `_ResourcePack.bsa` + 74 BSAs de CC, un BSA de companion con sufijo y comprimido, el puente `:11435` (traduccion en vivo) y d1-2B `:8084`. El modulo de dubbing se verifico con herramientas reales sin usar la GPU: inventario sobre el pack ES de USSEP (5204 archivos, 98.2% mapeados con texto), FUZ reales decodificados con ffmpeg, pipeline `dub run` completo (inventario -> alineacion con ASR echo -> traduccion en vivo del puente -> voz con referencia y `atempo` -> empaquetado con `xWMAEncode.exe` + roundtrip de decodificacion) y resume sin repetir trabajo.
