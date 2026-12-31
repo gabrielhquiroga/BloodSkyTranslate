@@ -904,6 +904,15 @@ pub fn parse_es_texts(text: str) -> Map<str, str> {
 /// Pick one ES reference clip for a voice type: the first audio file (sorted)
 /// under <es-dir>/<plugin-dir>/<voice-type>. None when the folder has no audio.
 pub fn pick_es_ref(es_dir: str, plugin_dir: str, voice_type: str) -> Option<str> needs { std.sys.Fs } {
+    let all = list_es_refs(es_dir, plugin_dir, voice_type)
+    if all.is_empty() {
+        return .None
+    }
+    .Some(all[0].clone())
+}
+
+/// All ES reference audio files for a voice type (sorted full paths).
+pub fn list_es_refs(es_dir: str, plugin_dir: str, voice_type: str) -> Vec<str> needs { std.sys.Fs } {
     let inner = std.path.join(es_dir, plugin_dir)
     let mid = std.path.join(inner, voice_type)
     let entries = list_dir_quiet(mid)
@@ -919,11 +928,244 @@ pub fn pick_es_ref(es_dir: str, plugin_dir: str, voice_type: str) -> Option<str>
             names.push(e.name.clone())
         }
     }
-    if names.is_empty() {
+    names.sort()
+    let out: Vec<str> = []
+    for n in names {
+        out.push(std.path.join(mid, n))
+    }
+    out
+}
+
+/// Analysis of a decoded wav candidate as a possible voice-clone reference.
+@derive(Copy)
+pub struct RefQuality {
+    total_ms: u64,
+    lead_ms: u64,
+    trail_ms: u64,
+    peak: u64,
+}
+
+/// Measure a 16-bit PCM RIFF/WAVE as a reference candidate: peak, total
+/// duration and the leading/trailing silence (frames whose peak stays at or
+/// below peak/10; a -60 dBFS floor for silence detection).
+pub fn wav_ref_quality(data: [u8]) -> Option<RefQuality> {
+    if data.len() < 12 {
         return .None
     }
-    names.sort()
-    .Some(std.path.join(mid, names[0].clone()))
+    if !fourcc_at(data, 0, 82, 73, 70, 70) || !fourcc_at(data, 8, 87, 65, 86, 69) {
+        return .None
+    }
+    let p: u64 = 12
+    let channels: u16 = 0
+    let rate: u32 = 0
+    let bits: u16 = 0
+    let got_fmt = false
+    while p + 8 <= data.len() {
+        let csize = u32_at(data, p + 4).to_u64()
+        let body = p + 8
+        if fourcc_at(data, p, 102, 109, 116, 32) {
+            if csize >= 16 && body + 16 <= data.len() {
+                channels = u16_at(data, body + 2)
+                rate = u32_at(data, body + 4)
+                bits = u16_at(data, body + 14)
+                got_fmt = true
+            }
+        } else if fourcc_at(data, p, 100, 97, 116, 97) {
+            if !got_fmt || bits != 16 || channels == 0 || rate == 0 {
+                return .None
+            }
+            let ch = channels.to_u64()
+            let frame_bytes = ch * 2
+            let avail = if body + csize > data.len() { data.len() - body } else { csize }
+            let frames = avail / frame_bytes
+            if frames == 0 {
+                return .None
+            }
+            let r64 = rate.to_u64()
+            let peak: u64 = 0
+            let f: u64 = 0
+            while f < frames {
+                let base = body + f * frame_bytes
+                let fp: u64 = 0
+                let c: u64 = 0
+                while c < ch {
+                    let raw = u16_at(data, base + c * 2).to_u64()
+                    let absv = if raw >= 32768 { 65536 - raw } else { raw }
+                    if absv > fp {
+                        fp = absv
+                    }
+                    c += 1
+                }
+                if fp > peak {
+                    peak = fp
+                }
+                f += 1
+            }
+            let total_ms = frames * 1000 / r64
+            if peak <= WAV_SILENT_PEAK {
+                return .Some(RefQuality { total_ms, lead_ms: total_ms, trail_ms: total_ms, peak })
+            }
+            let thr = peak / 10
+            let first_speech = frames
+            let last_speech: u64 = 0
+            let any = false
+            let g: u64 = 0
+            while g < frames {
+                let base = body + g * frame_bytes
+                let fp: u64 = 0
+                let c: u64 = 0
+                while c < ch {
+                    let raw = u16_at(data, base + c * 2).to_u64()
+                    let absv = if raw >= 32768 { 65536 - raw } else { raw }
+                    if absv > fp {
+                        fp = absv
+                    }
+                    c += 1
+                }
+                if fp > thr {
+                    if !any {
+                        first_speech = g
+                        any = true
+                    }
+                    last_speech = g
+                }
+                g += 1
+            }
+            if !any {
+                return .Some(RefQuality { total_ms, lead_ms: total_ms, trail_ms: total_ms, peak })
+            }
+            let lead_ms = first_speech * 1000 / r64
+            let trail_frames = frames - 1 - last_speech
+            let trail_ms = trail_frames * 1000 / r64
+            return .Some(RefQuality { total_ms, lead_ms, trail_ms, peak })
+        }
+        if body + csize > data.len() {
+            break
+        }
+        p = body + csize + (csize % 2)
+    }
+    .None
+}
+
+/// Score a reference candidate: 0 when unusable (silent, under 1.5 s, or without
+/// silence at the start and at the end); otherwise higher is better, peaking
+/// around 6 s (Qwen3-TTS clones from a short clip and prefers clean edges).
+pub fn ref_quality_score(q: RefQuality) -> u64 {
+    if q.peak <= WAV_SILENT_PEAK {
+        return 0
+    }
+    if q.total_ms < 1500 {
+        return 0
+    }
+    if q.lead_ms < 100 || q.trail_ms < 100 {
+        return 0
+    }
+    let ideal: u64 = 6000
+    let diff = if q.total_ms > ideal { q.total_ms - ideal } else { ideal - q.total_ms }
+    if diff >= 4500 {
+        return 100
+    }
+    let base = 10000 - diff * 2
+    base + (if q.lead_ms >= 200 { 50 } else { 0 }) + (if q.trail_ms >= 200 { 50 } else { 0 })
+}
+
+/// Pick the best ES reference clip for a voice type: it decodes up to 16
+/// candidates and scores them (speech with silence at both ends, duration near
+/// 6 s); the first candidate is kept as fallback when none qualifies. Returns a
+/// wav path usable as the reference (fuz/xwm are decoded into `tmp_wav`).
+pub fn pick_best_es_ref(es_dir: str, plugin_dir: str, voice_type: str, ffmpeg: str, tmp_wav: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let refs = list_es_refs(es_dir, plugin_dir, voice_type)
+    if refs.is_empty() {
+        return .None
+    }
+    let eval_wav = "${tmp_wav}.eval"
+    let best_idx: u64 = 0
+    let best_score: u64 = 0
+    let i: u64 = 0
+    while i < refs.len() && i < 16 {
+        let cand = refs[i]
+        let lower = std.text.ascii_lower_str(cand)
+        let data: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(cand)?) } catch { std.sys.IoError { .. } => .None }
+        let wav_bytes: Option<Vec<u8>> = match data {
+            .None => .None,
+            .Some(d) => {
+                if lower.ends_with(".wav") {
+                    .Some(d)
+                } else {
+                    let xwm: Option<Vec<u8>> = if lower.ends_with(".fuz") {
+                        match parse_fuz(d) {
+                            .Some(f) => .Some(f.xwm),
+                            .None => .None,
+                        }
+                    } else {
+                        .Some(d)
+                    }
+                    match xwm {
+                        .None => .None,
+                        .Some(x) => {
+                            if xwm_to_wav(x, eval_wav, ffmpeg, 60) {
+                                try { .Some(std.sys.Fs.read(eval_wav)?) } catch { std.sys.IoError { .. } => .None }
+                            } else {
+                                .None
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match wav_bytes {
+            .Some(wb) => {
+                let sc = match wav_ref_quality(wb) {
+                    .Some(q) => ref_quality_score(q),
+                    .None => 0,
+                }
+                if sc > best_score {
+                    best_score = sc
+                    best_idx = i
+                }
+            }
+            .None => {}
+        }
+        if best_score >= 9500 {
+            break
+        }
+        i += 1
+    }
+    let chosen = refs[best_idx].clone()
+    let lower = std.text.ascii_lower_str(chosen)
+    let mut_out = ""
+    if lower.ends_with(".wav") {
+        mut_out = chosen.clone()
+    } else {
+        let data: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(chosen)?) } catch { std.sys.IoError { .. } => .None }
+        match data {
+            .Some(d) => {
+                let xwm: Option<Vec<u8>> = if lower.ends_with(".fuz") {
+                    match parse_fuz(d) {
+                        .Some(f) => .Some(f.xwm),
+                        .None => .None,
+                    }
+                } else {
+                    .Some(d)
+                }
+                match xwm {
+                    .Some(x) => {
+                        if xwm_to_wav(x, tmp_wav, ffmpeg, 120) {
+                            mut_out = tmp_wav.clone()
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let _rm: bool = try { std.sys.Fs.remove(eval_wav)?; true } catch { std.sys.IoError { .. } => false }
+    if mut_out.is_empty() {
+        .None
+    } else {
+        .Some(mut_out)
+    }
 }
 
 /// Speed-adjust a wav with ffmpeg's atempo filter to the given percent factor.
@@ -1359,6 +1601,97 @@ test "align_to_tsv keeps the column count and align_summary counts" {
     assert s.contains("ok=1")
     assert s.contains("empty=1")
     assert s.contains("silent=1")
+}
+
+test "wav_ref_quality and ref_quality_score prefer speech with silence at both ends" {
+    let w = std.bytes.Bytes.new()
+    let n: u32 = 2000
+    w.push_str("RIFF")
+    w.push_u32_le(36 + n * 2)
+    w.push_str("WAVE")
+    w.push_str("fmt ")
+    w.push_u32_le(16)
+    w.push_u16_le(1)
+    w.push_u16_le(1)
+    w.push_u32_le(1000)
+    w.push_u32_le(2000)
+    w.push_u16_le(2)
+    w.push_u16_le(16)
+    w.push_str("data")
+    w.push_u32_le(n * 2)
+    let i: u64 = 0
+    while i < 2000 {
+        if i >= 200 && i < 1800 {
+            w.push_u16_le(5000)
+        } else {
+            w.push_u16_le(10)
+        }
+        i += 1
+    }
+    match wav_ref_quality(std.bytes.Bytes.into_vec(w)) {
+        .Some(q) => {
+            assert q.total_ms == 2000
+            assert q.lead_ms == 200
+            assert q.trail_ms == 200
+            assert ref_quality_score(q) > 0
+        }
+        .None => assert false,
+    }
+    // same shape with no leading silence: not a good sample
+    let w2 = std.bytes.Bytes.new()
+    w2.push_str("RIFF")
+    w2.push_u32_le(36 + n * 2)
+    w2.push_str("WAVE")
+    w2.push_str("fmt ")
+    w2.push_u32_le(16)
+    w2.push_u16_le(1)
+    w2.push_u16_le(1)
+    w2.push_u32_le(1000)
+    w2.push_u32_le(2000)
+    w2.push_u16_le(2)
+    w2.push_u16_le(16)
+    w2.push_str("data")
+    w2.push_u32_le(n * 2)
+    let j: u64 = 0
+    while j < 2000 {
+        if j < 1800 {
+            w2.push_u16_le(5000)
+        } else {
+            w2.push_u16_le(10)
+        }
+        j += 1
+    }
+    match wav_ref_quality(std.bytes.Bytes.into_vec(w2)) {
+        .Some(q) => {
+            assert q.lead_ms == 0
+            assert ref_quality_score(q) == 0
+        }
+        .None => assert false,
+    }
+    // pure silence is never usable
+    let w3 = std.bytes.Bytes.new()
+    w3.push_str("RIFF")
+    w3.push_u32_le(36 + n * 2)
+    w3.push_str("WAVE")
+    w3.push_str("fmt ")
+    w3.push_u32_le(16)
+    w3.push_u16_le(1)
+    w3.push_u16_le(1)
+    w3.push_u32_le(1000)
+    w3.push_u32_le(2000)
+    w3.push_u16_le(2)
+    w3.push_u16_le(16)
+    w3.push_str("data")
+    w3.push_u32_le(n * 2)
+    let k: u64 = 0
+    while k < 2000 {
+        w3.push_u16_le(0)
+        k += 1
+    }
+    match wav_ref_quality(std.bytes.Bytes.into_vec(w3)) {
+        .Some(q) => assert ref_quality_score(q) == 0,
+        .None => assert false,
+    }
 }
 
 test "parse_aligned_tsv keys fid:resp with heard and status" {

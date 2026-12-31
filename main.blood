@@ -1164,41 +1164,14 @@ fn cmd_dub_voice(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                 continue
             }
         }
-        // ES reference clip for this voice type (decoded once, cached)
+        // ES reference clip for this voice type: the best sample (needs silence
+        // at both ends, duration near 6 s), decoded once and cached
         let ref: str = match refs.lookup(l.voice_type) {
             .Some(r) => r,
             .None => {
                 let r = ""
-                match pick_es_ref(es_dir, l.plugin, l.voice_type) {
-                    .Some(clip) => {
-                        let clip_lower = std.text.ascii_lower_str(clip)
-                        if clip_lower.ends_with(".wav") {
-                            r = clip.clone()
-                        } else {
-                            let clip_data: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(clip)?) } catch { std.sys.IoError { .. } => .None }
-                            match clip_data {
-                                .None => {}
-                                .Some(cd) => {
-                                    let cxwm: Option<Vec<u8>> = if clip_lower.ends_with(".fuz") {
-                                        match parse_fuz(cd) {
-                                            .Some(f) => .Some(f.xwm),
-                                            .None => .None,
-                                        }
-                                    } else {
-                                        .Some(cd)
-                                    }
-                                    match cxwm {
-                                        .Some(cx) => {
-                                            if xwm_to_wav(cx, ref_wav, ffmpeg, 120) {
-                                                r = ref_wav.clone()
-                                            }
-                                        }
-                                        .None => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
+                match pick_best_es_ref(es_dir, l.plugin, l.voice_type, ffmpeg, ref_wav) {
+                    .Some(w) => { r = w },
                     .None => {}
                 }
                 refs.insert(l.voice_type.clone(), r.clone())
