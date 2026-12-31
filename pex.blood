@@ -383,6 +383,18 @@ pub fn parse_pex_quiet(data: [u8]) -> Option<PexScript> {
     r
 }
 
+/// True when a script's string table mentions GetName/GetDisplayName: only
+/// then can the script turn a game text into a runtime string value.
+pub fn pex_calls_name(strs: Vec<str>) -> bool {
+    for s in strs {
+        let l = std.text.ascii_lower_str(s)
+        if l == "getname" || l == "getdisplayname" {
+            return true
+        }
+    }
+    false
+}
+
 // --------------------------------------------------------------------------- tests
 // Synthetic script: source "Test.psc", one object with one function f and three
 // instructions: Return("Whiterun"), CmpEq(temp0, temp0, "Hello") and
@@ -415,6 +427,15 @@ test "parse_pex reads literals with their function and usage context" {
     assert sc.literals[1].context == "CmpEq"
     assert sc.literals[2].text == "Take"
     assert sc.literals[2].context == "CallMethod:playAnimation"
+}
+
+test "pex_calls_name detects GetName and GetDisplayName" {
+    let a: Vec<str> = ["", "GetName", "Flute"]
+    assert pex_calls_name(a)
+    let b: Vec<str> = ["", "PlaySong", "Flute"]
+    assert !pex_calls_name(b)
+    let c: Vec<str> = ["", "getdisplayname"]
+    assert pex_calls_name(c)
 }
 
 test "parse_pex rejects bad magic, wrong game id and truncation" {

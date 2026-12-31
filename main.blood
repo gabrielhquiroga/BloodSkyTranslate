@@ -108,8 +108,9 @@ fn usage() needs { std.sys.Stdio } {
     out("                                               AI pipeline: glossary -> validated base -> ES filter -> opt-in d1 -> LLM\n")
     out("  promote --lines <l.tsv> [--base validated.tsv]\n")
     out("                                               accumulate resolved llm lines into the validated base (feedback loop)\n")
-    out("  audit --lines <l.tsv> [--mod-dir <dir> | --plugin <esp>] [--all]\n")
-    out("                                               cross-check .pex script literals against translated text (quest risk)\n")
+    out("  audit --lines <l.tsv> [--mod-dir <dir> | --plugin <esp>] [--all] [--mark-keep]\n")
+    out("            [--decide NAME] [--d1 URL] [--d1-min-conf 0.70] [--no-d1]\n")
+    out("                                               .pex script literals vs translated text; compare hits kept unless d1 says noise\n")
 }
 
 fn cmd_extract(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
@@ -1980,7 +1981,7 @@ fn cmd_promote(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     0
 }
 
-fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let lpath = arg_val(args, "--lines") ?? ""
     if lpath.is_empty() {
         err("audit: need --lines <lines.tsv>\n")
@@ -2073,10 +2074,101 @@ fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         }
     }
     let n_hits = hits.len()
+    let no_d1 = has_flag(args, "--no-d1")
+    let mark_keep = has_flag(args, "--mark-keep")
+    let min_conf: f64 = std.num.parse_f64(arg_val(args, "--d1-min-conf") ?? "0.70") ?? 0.70
+    let decide_engine = resolve_decide_engine(args)
+    let d1_active = !no_d1 && decide_engine.is_some()
+    let active = d1_active
+    let tags: Vec<str> = []
+    let notes: Vec<str> = []
+    let keep_keys = Map.new<str, bool>()
+    let n_keep: u64 = 0
+    let n_rule: u64 = 0
+    let n_model: u64 = 0
+    let hi: u64 = 0
+    while hi < n_hits {
+        let h = hits[hi]
+        let is_cmp = audit_is_compare(h.context)
+        let verdict: Option<AuditVerdict> = .None
+        if is_cmp && active {
+            match decide_engine {
+                .Some(de) => {
+                    let ln = al[h.line]
+                    let ctx = audit_hit_context(h, ln)
+                    match audit_classify(de, ctx, 30) {
+                        .Some(v) => { verdict = .Some(v) },
+                        .None => {
+                            active = false
+                            std.sys.Stdio.eprintln("warning: decision engine '${de.name}' unavailable; keeping the remaining candidates")
+                        },
+                    }
+                }
+                .None => {}
+            }
+        }
+        let keep = audit_should_keep(is_cmp, verdict, min_conf)
+        let note = ""
+        if !is_cmp {
+            note.push("rule")
+        } else {
+            match verdict {
+                .Some(v) => {
+                    if v.noise {
+                        note.push("d1 noise ")
+                    } else {
+                        note.push("d1 real ")
+                    }
+                    note.push(std.text.show(v.confidence))
+                }
+                .None => note.push("fallback"),
+            }
+        }
+        notes.push(note)
+        if keep {
+            n_keep += 1
+            keep_keys.insert(audit_key(al[h.line].source), true)
+            tags.push("KEEP")
+        } else if !is_cmp {
+            n_rule += 1
+            tags.push("noise")
+        } else {
+            n_model += 1
+            tags.push("noise")
+        }
+        hi += 1
+    }
     out("audit: scripts=${n_scripts} literal_uses=${n_lits} lines=${al.len()} matches=${n_hits} bad=${n_bad}\n")
-    for h in hits {
+    let shown: u64 = 0
+    while shown < n_hits {
+        let h = hits[shown]
         let ln = al[h.line]
-        out("  ${h.script} ${h.func} [${h.context}] \"${h.literal}\" <= ${ln.sig} ${ln.fid} ${ln.champ} ${ln.occ} \"${ln.source}\" -> \"${ln.target}\"\n")
+        let tag = tags[shown]
+        let note = notes[shown]
+        out("  ${tag} ${h.script} ${h.func} [${h.context}] \"${h.literal}\" <= ${ln.sig} ${ln.fid} ${ln.champ} ${ln.occ} \"${ln.source}\" -> \"${ln.target}\" (${note})\n")
+        shown += 1
+    }
+    out("classify: keep=${n_keep} noise_rule=${n_rule} noise_model=${n_model} model=${d1_active}\n")
+    if mark_keep && n_keep > 0 {
+        let outp = arg_val(args, "-o") ?? (arg_val(args, "--output") ?? lpath)
+        let j: u64 = 0
+        let marked: u64 = 0
+        while j < lines.len() {
+            let k = audit_key(lines[j].source)
+            match keep_keys.lookup(k) {
+                .Some(_) => {
+                    lines[j].status = "keep"
+                    lines[j].target = ""
+                    marked += 1
+                }
+                .None => {}
+            }
+            j += 1
+        }
+        try { std.sys.Fs.write(outp, std.bytes.of_str(lines_to_tsv(lines)))? } catch {
+            std.sys.IoError { .. } => { err("audit: cannot write ${outp}\n"); return 1 },
+        }
+        out("marked ${marked} lines keep -> ${outp}\n")
     }
     if n_hits == 0 {
         out("RESULT: OK\n")

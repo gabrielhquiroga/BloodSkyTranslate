@@ -21,6 +21,14 @@ pub struct AuditHit {
     context: str,
     literal: str,
     line: u64,
+    name_call: bool,
+}
+
+/// One audit classification: noise (open verdict says harmless) or keep.
+@derive(Copy)
+pub struct AuditVerdict {
+    noise: bool,
+    confidence: f64,
 }
 
 /// Normalized audit key: trimmed ASCII lowercase.
@@ -71,6 +79,7 @@ pub fn audit_index(al: Vec<AuditLine>) -> Map<str, Vec<u64>> {
 /// Cross one parsed script against the audit index, appending hits.
 pub fn audit_script(name: str, sc: PexScript, idx: Map<str, Vec<u64>>, mut hits: Vec<AuditHit>) -> u64 {
     let count: u64 = 0
+    let nc = pex_calls_name(sc.strings)
     for lit in sc.literals {
         let k = audit_key(lit.text)
         if k.is_empty() {
@@ -85,6 +94,7 @@ pub fn audit_script(name: str, sc: PexScript, idx: Map<str, Vec<u64>>, mut hits:
                         context: lit.context.clone(),
                         literal: lit.text.clone(),
                         line: li,
+                        name_call: nc,
                     })
                     count += 1
                 }
@@ -93,6 +103,153 @@ pub fn audit_script(name: str, sc: PexScript, idx: Map<str, Vec<u64>>, mut hits:
         }
     }
     count
+}
+
+/// True for the comparison opcodes: the only literal use that can break when
+/// the compared value comes from translated game text.
+pub fn audit_is_compare(context: str) -> bool {
+    context == "CmpEq" || context == "CmpLt" || context == "CmpLte" || context == "CmpGt" || context == "CmpGte"
+}
+
+/// Context text handed to the decision model for one candidate hit.
+pub fn audit_hit_context(h: AuditHit, ln: AuditLine) -> str {
+    let call = if h.name_call { "yes" } else { "no" }
+    let target = if ln.target.is_empty() { "(not translated yet)" } else { ln.target.clone() }
+    "Papyrus script ${h.script}, function ${h.func}, opcode ${h.context} uses the string literal \"${h.literal}\". The same English text is ESP ${ln.sig} ${ln.fid} ${ln.champ} (\"${ln.source}\" -> Spanish \"${target}\"). Script mentions GetName/GetDisplayName: ${call}."
+}
+
+/// System One request for the audit question (choice real/noise).
+pub fn audit_d1_body(ctx: str) -> str {
+    let out = "{\"state\":\""
+    out.push(json_escape(ctx))
+    out.push("\",\"questions\":{\"risk\":{\"type\":\"choice\",\"instructions\":\"Will translating the ESP text break this Papyrus script?\",\"criteria\":{")
+    out.push("\"real\":\"The literal is compared against a value that comes from game text (GetName, GetDisplayName, an item, form or quest name, a string read from a record), so the comparison fails once that text is translated; the source text must stay untranslated or the script literal must change with it\",")
+    out.push("\"noise\":\"The literal is display text, a state, animation or event name, a method argument, or an unrelated identifier that merely coincides with the ESP text; translating the ESP text does not change this script's behavior\"}}}}")
+    out
+}
+
+/// Parse the System One audit answer (`answers.risk.choice` + confidence).
+pub fn parse_audit_d1(raw: str) -> Option<AuditVerdict> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let parsed: Option<(str, f64)> = try {
+        let ans = cur.field("answers")?
+        let risk = ans.field("risk")?
+        let choice = risk.field("choice")?.as_str()?
+        let conf = risk.opt_f64("confidence")? ?? 0.0
+        .Some((choice.clone(), conf))
+    } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(p) => {
+            if p.0 == "real" {
+                .Some(AuditVerdict { noise: false, confidence: p.1 })
+            } else if p.0 == "noise" {
+                .Some(AuditVerdict { noise: true, confidence: p.1 })
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Chat-engine prompt for the audit question (same real/noise choice).
+pub fn audit_chat_prompt(ctx: str) -> str {
+    let out = "Evalua un posible conflicto de traduccion en un script Papyrus de Skyrim SE. Responde UN solo objeto JSON, sin texto extra, con esta forma: {\"risk\":\"real\",\"confidence\":0.0}\n"
+    out.push("risk (elige UNO): real | noise\n")
+    out.push("- real: el literal se compara contra un valor que viene del texto del juego (GetName, GetDisplayName, nombre de item, form o quest), asi que la comparacion falla si ese texto se traduce; el texto debe quedar sin traducir o el literal del script debe cambiar junto con el\n")
+    out.push("- noise: el literal es texto de display, nombre de estado/animacion/evento, argumento o identificador que coincide por casualidad; traducir el texto del ESP no cambia el comportamiento del script\n")
+    out.push("confidence: numero entre 0.0 y 1.0 con tu confianza en la decision\n")
+    out.push("\nContexto: ")
+    out.push(ctx)
+    out
+}
+
+/// Tolerant parse of a chat audit answer: first `{` .. last `}`, then risk + confidence.
+pub fn parse_audit_chat(raw: str) -> Option<AuditVerdict> {
+    let n = raw.len()
+    let start: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < n {
+        if raw.byte(i) == 123 {
+            start = i
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        return .None
+    }
+    let end: u64 = 0
+    let j = n
+    while j > start {
+        if raw.byte(j - 1) == 125 {
+            end = j
+            break
+        }
+        j -= 1
+    }
+    if end <= start {
+        return .None
+    }
+    let obj = raw[start..end].clone()
+    let cur = std.json.Cursor.new(std.bytes.of_str(obj))
+    let parsed: Option<(str, f64)> = try {
+        let risk = cur.opt_str("risk")? ?? ""
+        let conf = cur.opt_f64("confidence")? ?? 0.0
+        .Some((risk.clone(), conf))
+    } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(p) => {
+            if p.0 == "real" {
+                .Some(AuditVerdict { noise: false, confidence: p.1 })
+            } else if p.0 == "noise" {
+                .Some(AuditVerdict { noise: true, confidence: p.1 })
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Ask the decide engine whether a literal collision is a real dependency.
+/// systemone_decide uses its own question; chat adapters use the prompt.
+pub fn audit_classify(p: EngineProfile, ctx: str, timeout_s: u64) -> Option<AuditVerdict> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if p.adapter == "systemone_decide" {
+        let base = match p.url {
+            .Some(u) => u.clone(),
+            .None => return .None,
+        }
+        let url = join_url(base, "v1/systemone")
+        let raw = http_post_json(url, audit_d1_body(ctx), timeout_s)
+        return match raw {
+            .Some(s) => parse_audit_d1(s),
+            .None => .None,
+        }
+    }
+    if p.adapter == "ollama_chat" || p.adapter == "openai_chat" || p.adapter == "anthropic_chat" {
+        let raw = chat_adapter_call(p, audit_chat_prompt(ctx), timeout_s)
+        return match raw {
+            .Some(s) => parse_audit_chat(s),
+            .None => .None,
+        }
+    }
+    .None
+}
+
+/// Final keep decision for one candidate hit: only comparison opcodes matter;
+/// they are kept unless the model says noise with at least `min_conf`.
+/// No model answer (engine off or down) falls back to keep.
+pub fn audit_should_keep(is_compare: bool, verdict: Option<AuditVerdict>, min_conf: f64) -> bool {
+    if !is_compare {
+        return false
+    }
+    match verdict {
+        .Some(v) => !(v.noise && v.confidence >= min_conf),
+        .None => true,
+    }
 }
 
 /// Directory entries of a folder; empty when unreadable.
@@ -210,4 +367,74 @@ test "audit_basename and audit_dirname handle both separators" {
     assert audit_basename("scripts/a.pex") == "a.pex"
     assert audit_dirname("C:\\mods\\x\\a.esp") == "C:\\mods\\x"
     assert audit_dirname("a.esp") == "."
+}
+
+test "audit_is_compare only accepts comparison opcodes" {
+    assert audit_is_compare("CmpEq")
+    assert audit_is_compare("CmpLt")
+    assert audit_is_compare("CmpGte")
+    assert !audit_is_compare("Return")
+    assert !audit_is_compare("CallMethod:playAnimation")
+    assert !audit_is_compare("GotoState")
+}
+
+test "parse_audit_d1 reads the risk verdict and rejects junk" {
+    let ok = parse_audit_d1("{\"answers\":{\"risk\":{\"choice\":\"noise\",\"confidence\":0.83}}}")
+    match ok {
+        .Some(v) => {
+            assert v.noise
+            assert v.confidence > 0.8
+        }
+        .None => assert false,
+    }
+    let real = parse_audit_d1("{\"answers\":{\"risk\":{\"choice\":\"real\",\"confidence\":0.72}}}")
+    match real {
+        .Some(v) => {
+            assert !v.noise
+            assert v.confidence > 0.7
+        }
+        .None => assert false,
+    }
+    assert parse_audit_d1("{}").is_none()
+    assert parse_audit_d1("{\"answers\":{\"risk\":{\"choice\":\"maybe\"}}}").is_none()
+}
+
+test "parse_audit_chat tolerates prose and defaults confidence" {
+    let ok = parse_audit_chat("Claro: {\"risk\":\"noise\",\"confidence\":0.9} listo")
+    match ok {
+        .Some(v) => {
+            assert v.noise
+            assert v.confidence > 0.8
+        }
+        .None => assert false,
+    }
+    let low = parse_audit_chat("{\"risk\":\"real\"}")
+    match low {
+        .Some(v) => {
+            assert !v.noise
+            assert v.confidence == 0.0
+        }
+        .None => assert false,
+    }
+    assert parse_audit_chat("sin json").is_none()
+}
+
+test "audit_should_keep keeps comparisons unless model says noise with confidence" {
+    assert !audit_should_keep(false, .None, 0.7)
+    assert audit_should_keep(true, .None, 0.7)
+    assert audit_should_keep(true, .Some(AuditVerdict { noise: false, confidence: 0.95 }), 0.7)
+    assert audit_should_keep(true, .Some(AuditVerdict { noise: true, confidence: 0.5 }), 0.7)
+    assert !audit_should_keep(true, .Some(AuditVerdict { noise: true, confidence: 0.7 }), 0.7)
+}
+
+test "audit_d1_body is valid JSON with the risk question" {
+    let b = audit_d1_body("script \"x\"")
+    let cur = std.json.Cursor.new(std.bytes.of_str(b))
+    let st = cur.field("state")?.as_str()?
+    assert st == "script \"x\""
+    let q = cur.field("questions")?
+    let risk = q.field("risk")?
+    let crit = risk.field("criteria")?
+    assert crit.field("real")?.as_str()?.contains("GetName")
+    assert crit.field("noise")?.as_str()?.contains("display")
 }
