@@ -11,7 +11,7 @@
     { "name": "openai-tts", "adapter": "openai_tts", "url": "https://api.openai.com/v1", "model": "gpt-4o-mini-tts", "voice": "alloy", "api_key_env": "OPENAI_API_KEY" },
     { "name": "elevenlabs-tts", "adapter": "elevenlabs_tts", "url": "https://api.elevenlabs.io", "model": "eleven_multilingual_v2", "voice": "VOICE_ID_HERE", "api_key_env": "ELEVENLABS_API_KEY" },
     { "name": "cartesia", "adapter": "cartesia_tts", "url": "https://api.cartesia.ai", "model": "sonic-2", "voice": "VOICE_ID_HERE", "api_key_env": "CARTESIA_API_KEY" },
-    { "name": "local-clone-tts", "adapter": "tts_process", "command": "C:/dev/qwen3-tts/run_tts.ps1", "args": ["--text", "{text}", "--out", "{out}", "--ref", "{ref}", "--lang", "{lang}"] },
+    { "name": "local-clone-tts", "adapter": "tts_process", "command": "C:/dev/qwen3-tts/.venv/Scripts/python.exe", "args": ["C:/dev/qwen3-tts/run_tts.py", "--text", "{text}", "--out", "{out}", "--ref", "{ref}", "--lang", "{lang}", "--model", "{model}"], "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base" },
     { "name": "elevenlabs-clone", "adapter": "elevenlabs_clone", "url": "https://api.elevenlabs.io", "api_key_env": "ELEVENLABS_API_KEY" }
   ],
   "defaults": {

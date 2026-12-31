@@ -107,7 +107,7 @@ El `engines.json` del cwd esta **gitignoreado**: es la forma de tener defaults p
     { "name": "d1", "adapter": "systemone_decide", "url": "http://127.0.0.1:8084" },
     { "name": "whisper-local", "adapter": "whisper_local", "command": "whisper-wrapper.cmd", "args": ["{input}", "{output}", "{lang}"] },
     { "name": "openai-tts", "adapter": "openai_tts", "url": "https://api.openai.com/v1", "model": "gpt-4o-mini-tts", "voice": "alloy", "api_key_env": "OPENAI_API_KEY" },
-    { "name": "local-clone-tts", "adapter": "tts_process", "command": "run_tts.ps1", "args": ["--text", "{text}", "--out", "{out}", "--ref", "{ref}", "--lang", "{lang}"] }
+    { "name": "local-clone-tts", "adapter": "tts_process", "command": "C:/dev/qwen3-tts/.venv/Scripts/python.exe", "args": ["C:/dev/qwen3-tts/run_tts.py", "--text", "{text}", "--out", "{out}", "--ref", "{ref}", "--lang", "{lang}", "--model", "{model}"], "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base" }
   ],
   "defaults": { "chat": "ollama", "tts": "local-clone-tts" }
 }
@@ -148,6 +148,8 @@ exit /b %ERRORLEVEL%
 Igual patron para TTS/clon local (`tts_process`): el script del usuario recibe `{text}`, `{out}`, `{ref}` y `{lang}` y escribe el audio en `{out}`. Ojo: si la plantilla lleva `--ref` y `{ref}` como entradas separadas y no hay clip de referencia, la entrada `{ref}` se descarta pero el literal `--ref` queda colgando: el wrapper debe tolerarlo (o usar la forma `--ref={ref}` segun su parser).
 
 En Windows, `whisper_local`/`tts_process` lanzan el proceso directo (CreateProcess), que **no ejecuta `.cmd` por si solo**: configurar `"command": "cmd.exe"` y `"args": ["/c", "<ruta absoluta al wrapper.cmd>", "{input}", "{output}", "{lang}"]` (o el equivalente para `tts_process`).
+
+Instalacion local de referencia (probada en RTX 5060 Ti 16 GB): **Qwen3-TTS-12Hz-1.7B-Base** (Apache-2.0, clonacion con ~3 s de audio, 24 kHz, 10 idiomas incluido español) en `C:\dev\qwen3-tts` (venv Python 3.12 + torch cu128; pesos ~4.3 GB en el cache de HF) con el wrapper `run_tts.py` (contrato `--text --out --ref --lang --model`; tolera `--ref` colgante y usa `x_vector_only_mode` cuando no hay transcript de la referencia). Perfil: ver `engines.example.json` (`local-clone-tts`). Costo medido: carga ~14 s por invocacion (proceso por linea) y generacion ~13 s por 3 s de audio sin flash-attn; el `dub voice` completo de una linea (pick_best_es_ref + TTS + atempo) tardo ~54 s.
 
 ## Dubbing (mods con audio propio)
 
