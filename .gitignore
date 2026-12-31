@@ -8,3 +8,4 @@ engines.json
 *.o
 *.obj
 /blood_sky_translate
+vendor/
