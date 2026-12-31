@@ -1,0 +1,213 @@
+// Translation audit: cross-references the string literals used by compiled
+// Papyrus scripts (.pex) against the ESP text the translation changes, so a
+// match (a script comparing against or passing a string that the translation
+// rewrites) can be reviewed before it breaks a quest or an event.
+namespace blood_sky_translate
+
+/// One line eligible for the audit (the text the translation would change).
+pub struct AuditLine {
+    sig: str,
+    fid: str,
+    champ: str,
+    occ: str,
+    source: str,
+    target: str,
+}
+
+/// One finding: a script literal equal to a changed line's source.
+pub struct AuditHit {
+    script: str,
+    func: str,
+    context: str,
+    literal: str,
+    line: u64,
+}
+
+/// Normalized audit key: trimmed ASCII lowercase.
+pub fn audit_key(s: str) -> str {
+    std.text.ascii_lower_str(s.trim())
+}
+
+/// Lines the audit compares: by default the ones whose target differs from the
+/// source (what `patch` writes); with `use_all` every non-empty source line
+/// (pre-translation audit).
+pub fn audit_lines(lines: Vec<Line>, use_all: bool) -> Vec<AuditLine> {
+    let out: Vec<AuditLine> = []
+    for l in lines {
+        let take = use_all || (!l.target.is_empty() && l.target != l.source)
+        if take && !l.source.trim().is_empty() {
+            out.push(AuditLine {
+                sig: l.sig.clone(),
+                fid: hex8(l.fid),
+                champ: l.champ.clone(),
+                occ: std.text.show(l.occ),
+                source: l.source.clone(),
+                target: l.target.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Map normalized source -> indexes in `al`, for the literal lookup.
+pub fn audit_index(al: Vec<AuditLine>) -> Map<str, Vec<u64>> {
+    let m = Map.new<str, Vec<u64>>()
+    let i: u64 = 0
+    while i < al.len() {
+        let k = audit_key(al[i].source)
+        if !k.is_empty() {
+            let cur: Vec<u64> = match m.lookup(k) {
+                .Some(v) => v.clone(),
+                .None => [],
+            }
+            cur.push(i)
+            m.insert(k, cur)
+        }
+        i += 1
+    }
+    m
+}
+
+/// Cross one parsed script against the audit index, appending hits.
+pub fn audit_script(name: str, sc: PexScript, idx: Map<str, Vec<u64>>, mut hits: Vec<AuditHit>) -> u64 {
+    let count: u64 = 0
+    for lit in sc.literals {
+        let k = audit_key(lit.text)
+        if k.is_empty() {
+            continue
+        }
+        match idx.lookup(k) {
+            .Some(v) => {
+                for li in v {
+                    hits.push(AuditHit {
+                        script: name.clone(),
+                        func: lit.func.clone(),
+                        context: lit.context.clone(),
+                        literal: lit.text.clone(),
+                        line: li,
+                    })
+                    count += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    count
+}
+
+/// Directory entries of a folder; empty when unreadable.
+fn audit_dir(root: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => [] }
+}
+
+/// Collect loose .pex files under root (recursive, case-insensitive suffix).
+pub fn audit_loose_pex(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = audit_dir(root)
+    for e in entries {
+        let child = std.path.join(root, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            if !e.hidden {
+                audit_loose_pex(child, mut out)
+            }
+        } else if e.kind == std.sys.FileKind.File {
+            if std.text.ascii_lower_str(e.name).ends_with(".pex") {
+                out.push(child)
+            }
+        }
+    }
+}
+
+/// Top-level .bsa files under root.
+pub fn audit_bsas(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = audit_dir(root)
+    for e in entries {
+        if e.kind == std.sys.FileKind.File && std.text.ascii_lower_str(e.name).ends_with(".bsa") {
+            out.push(std.path.join(root, e.name))
+        }
+    }
+    out
+}
+
+/// Last path component (handles \\ and /).
+pub fn audit_basename(path: str) -> str {
+    let found = false
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92 || b == 47 {
+            cut = i
+            found = true
+        }
+        i += 1
+    }
+    if found {
+        return path[cut + 1..].clone()
+    }
+    path.clone()
+}
+
+/// Parent folder of a path (handles \\ and /); "." when there is none.
+pub fn audit_dirname(path: str) -> str {
+    let found = false
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92 || b == 47 {
+            cut = i
+            found = true
+        }
+        i += 1
+    }
+    if found {
+        return path[0..cut].clone()
+    }
+    "."
+}
+
+test "audit_key trims and lowercases" {
+    assert audit_key("  Hello World ") == "hello world"
+    assert audit_key("") == ""
+}
+
+test "audit_lines selects changed targets or every source" {
+    let l1 = Line { sig: "ACTI", fid: 1, champ: "FULL", occ: 0, status: "llm", source: "Take", target: "Coger", sid: 0 }
+    let l2 = Line { sig: "ACTI", fid: 2, champ: "FULL", occ: 0, status: "keep", source: "Keep me", target: "", sid: 0 }
+    let lines: Vec<Line> = [l1, l2]
+    let changed = audit_lines(lines, false)
+    assert changed.len() == 1
+    assert changed[0].source == "Take" && changed[0].target == "Coger"
+    let all = audit_lines(lines, true)
+    assert all.len() == 2
+}
+
+test "audit_index and audit_script find a literal equal to a changed source" {
+    let mk = Line { sig: "ACTI", fid: 1, champ: "FULL", occ: 0, status: "llm", source: "Flute", target: "Flauta", sid: 0 }
+    let al: Vec<AuditLine> = audit_lines([mk], false)
+    let idx = audit_index(al)
+    let sc = PexScript {
+        source: "bardsongsscript.psc",
+        strings: [],
+        literals: [
+            PexLiteral { text: "Flute", func: "PlaySong", context: "CmpEq" },
+            PexLiteral { text: "Drum", func: "PlaySong", context: "CmpEq" },
+        ],
+    }
+    let hits: Vec<AuditHit> = []
+    let n = audit_script("bardsongsscript.pex", sc, idx, mut hits)
+    assert n == 1
+    assert hits.len() == 1
+    assert hits[0].literal == "Flute"
+    assert hits[0].func == "PlaySong"
+    assert hits[0].context == "CmpEq"
+    assert hits[0].line == 0
+}
+
+test "audit_basename and audit_dirname handle both separators" {
+    assert audit_basename("C:\\mods\\x\\scripts\\a.pex") == "a.pex"
+    assert audit_basename("scripts/a.pex") == "a.pex"
+    assert audit_dirname("C:\\mods\\x\\a.esp") == "C:\\mods\\x"
+    assert audit_dirname("a.esp") == "."
+}

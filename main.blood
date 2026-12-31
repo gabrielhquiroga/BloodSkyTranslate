@@ -108,6 +108,8 @@ fn usage() needs { std.sys.Stdio } {
     out("                                               AI pipeline: glossary -> validated base -> ES filter -> opt-in d1 -> LLM\n")
     out("  promote --lines <l.tsv> [--base validated.tsv]\n")
     out("                                               accumulate resolved llm lines into the validated base (feedback loop)\n")
+    out("  audit --lines <l.tsv> [--mod-dir <dir> | --plugin <esp>] [--all]\n")
+    out("                                               cross-check .pex script literals against translated text (quest risk)\n")
 }
 
 fn cmd_extract(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
@@ -1978,6 +1980,113 @@ fn cmd_promote(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     0
 }
 
+fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let lpath = arg_val(args, "--lines") ?? ""
+    if lpath.is_empty() {
+        err("audit: need --lines <lines.tsv>\n")
+        return 1
+    }
+    let mod_flag = arg_val(args, "--mod-dir") ?? ""
+    let plugin = arg_val(args, "--plugin") ?? ""
+    let mod_dir = if !mod_flag.is_empty() {
+        mod_flag.clone()
+    } else if !plugin.is_empty() {
+        audit_dirname(plugin)
+    } else {
+        err("audit: need --mod-dir <dir> or --plugin <plugin.esp>\n")
+        return 1
+    }
+    let use_all = has_flag(args, "--all")
+    let text = try { std.sys.Fs.read_text(lpath)? } catch {
+        std.sys.IoError { .. } => { err("audit: cannot read ${lpath}\n"); return 1 },
+        std.Malformed { .. } => { err("audit: cannot read ${lpath}\n"); return 1 },
+    }
+    let lines = try { parse_lines_tsv(text)? } catch {
+        std.Malformed { .. } => { err("audit: bad lines file\n"); return 1 },
+        std.Overflow { .. } => { err("audit: bad lines file\n"); return 1 },
+    }
+    let al = audit_lines(lines, use_all)
+    let idx = audit_index(al)
+    let hits: Vec<AuditHit> = []
+    let n_scripts: u64 = 0
+    let n_lits: u64 = 0
+    let n_bad: u64 = 0
+    let loose: Vec<str> = []
+    audit_loose_pex(mod_dir, mut loose)
+    for sp in loose {
+        let data: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(sp)?) } catch { std.sys.IoError { .. } => .None }
+        match data {
+            .Some(d) => match parse_pex_quiet(d) {
+                .Some(sc) => {
+                    n_scripts += 1
+                    n_lits += sc.literals.len()
+                    let name = audit_basename(sp)
+                    let _n = audit_script(name, sc, idx, mut hits)
+                }
+                .None => { n_bad += 1 },
+            },
+            .None => { n_bad += 1 },
+        }
+    }
+    let bsas = audit_bsas(mod_dir)
+    for bp in bsas {
+        let files: Option<Vec<BsaFile>> = try { .Some(bsa_directory_from_file(bp)?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        match files {
+            .Some(list) => {
+                for f in list {
+                    if !std.text.ascii_lower_str(f.name).ends_with(".pex") {
+                        continue
+                    }
+                    let name = f.name.clone()
+                    let ent = BsaFile {
+                        folder: f.folder.clone(),
+                        name: f.name.clone(),
+                        size: f.size,
+                        offset: f.offset,
+                        compressed: f.compressed,
+                    }
+                    let bytes: Option<Vec<u8>> = try { .Some(bsa_entry_from_file(bp, ent)?) } catch {
+                        std.sys.IoError { .. } => .None,
+                        std.Malformed { .. } => .None,
+                        std.Overflow { .. } => .None,
+                    }
+                    match bytes {
+                        .Some(d) => match parse_pex_quiet(d) {
+                            .Some(sc) => {
+                                n_scripts += 1
+                                n_lits += sc.literals.len()
+                                let _n = audit_script(name, sc, idx, mut hits)
+                            }
+                            .None => { n_bad += 1 },
+                        },
+                        .None => { n_bad += 1 },
+                    }
+                }
+            }
+            .None => {
+                err("audit: cannot read ${bp}\n")
+            }
+        }
+    }
+    let n_hits = hits.len()
+    out("audit: scripts=${n_scripts} literal_uses=${n_lits} lines=${al.len()} matches=${n_hits} bad=${n_bad}\n")
+    for h in hits {
+        let ln = al[h.line]
+        out("  ${h.script} ${h.func} [${h.context}] \"${h.literal}\" <= ${ln.sig} ${ln.fid} ${ln.champ} ${ln.occ} \"${ln.source}\" -> \"${ln.target}\"\n")
+    }
+    if n_hits == 0 {
+        out("RESULT: OK\n")
+        0
+    } else {
+        out("RESULT: CHECK\n")
+        1
+    }
+}
+
 fn cmd_strings_translate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let pos = positionals(args)
     if pos.len() < 1 {
@@ -2090,6 +2199,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         cmd_translate(args)
     } else if cmd == "promote" {
         cmd_promote(args)
+    } else if cmd == "audit" {
+        cmd_audit(args)
     } else if cmd == "engines" {
         cmd_engines(args)
     } else if cmd == "asr" {
