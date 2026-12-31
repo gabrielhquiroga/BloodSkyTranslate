@@ -87,6 +87,127 @@ pub fn glossary_lookup(g: Map<str, str>, term: str) -> Option<str> {
     g.lookup(key)
 }
 
+/// Parse (source, target) pairs from a TSV, preserving file order.
+pub fn pairs_from_tsv(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for raw in text.split("\n") {
+        if raw.trim().is_empty() {
+            continue
+        }
+        let row = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        let f = row.split("\t")
+        if f.len() < 2 {
+            continue
+        }
+        out.push((unesc_field(f[0]), unesc_field(f[1])))
+    }
+    out
+}
+
+/// Collect validated pairs from a lines TSV: status `llm` with a non-empty target.
+pub fn collect_validated(text: str) -> Vec<(str, str)> fails { std.Malformed, std.Overflow } {
+    let lines = parse_lines_tsv(text)?
+    let out: Vec<(str, str)> = []
+    for l in lines {
+        if l.status == "llm" && !l.target.trim().is_empty() {
+            out.push((l.source.clone(), l.target.clone()))
+        }
+    }
+    out
+}
+
+/// Merge freshly validated pairs into the existing base: existing keys keep their
+/// position and take the new target (latest validated wins across runs); unseen
+/// keys append in first-seen order.
+pub fn merge_pairs(existing: Vec<(str, str)>, fresh: Vec<(str, str)>) -> Vec<(str, str)> {
+    let fmap = Map.new<str, str>()
+    let order: Vec<(str, str)> = []
+    for p in fresh {
+        let k = std.text.ascii_lower_str(p.0.trim())
+        let is_new = match fmap.lookup(k) {
+            .None => true,
+            .Some(_) => false,
+        }
+        if is_new {
+            order.push((p.0.clone(), p.1.clone()))
+        }
+        fmap.insert(k, p.1.clone())
+    }
+    let pos = Map.new<str, u64>()
+    let i: u64 = 0
+    while i < existing.len() {
+        let k = std.text.ascii_lower_str(existing[i].0.trim())
+        pos.insert(k, i)
+        i += 1
+    }
+    let out: Vec<(str, str)> = []
+    let j: u64 = 0
+    while j < existing.len() {
+        let k = std.text.ascii_lower_str(existing[j].0.trim())
+        match fmap.lookup(k) {
+            .Some(v) => out.push((existing[j].0.clone(), v)),
+            .None => out.push((existing[j].0.clone(), existing[j].1.clone())),
+        }
+        j += 1
+    }
+    for pair in order {
+        let k = std.text.ascii_lower_str(pair.0.trim())
+        match pos.lookup(k) {
+            .None => out.push((pair.0.clone(), pair.1.clone())),
+            .Some(_) => {},
+        }
+    }
+    out
+}
+
+/// Load the validated base TSV (glossary format). A missing or unreadable file
+/// degrades to an empty map: the base is a feedback loop, never a hard dependency
+/// (best-effort idiom as companion_en_ids: the failed load yields no hits and the
+/// lines go on to the Spanish filter / decision engine / LLM).
+pub fn load_validated_base(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let m: Option<Map<str, str>> = try { .Some(load_glossary_tsv(std.sys.Fs.read_text(path)?)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    match m {
+        .Some(g) => g,
+        .None => Map.new<str, str>(),
+    }
+}
+
+test "validated base: pairs_from_tsv roundtrip preserves order" {
+    let pairs: Vec<(str, str)> = [("Hello there", "Hola, soldado"), ("Wait", "Espera")]
+    let t = pairs_to_tsv(pairs)
+    let back = pairs_from_tsv(t)
+    assert back.len() == 2
+    assert back[0].0 == "Hello there" && back[0].1 == "Hola, soldado"
+    assert back[1].0 == "Wait" && back[1].1 == "Espera"
+}
+
+test "validated base: collect_validated keeps only llm lines with target" {
+    let tsv = "FULL\t00010DCD\tFULL\t0\tllm\tHello there\tHola, soldado\nFULL\t00000001\tFULL\t0\tkeep\tSomeName\t\nFULL\t00000002\tFULL\t0\ttodo\tPending line\t\nFULL\t00000003\tFULL\t0\tllm\tEmpty target\t\n"
+    let fresh = collect_validated(tsv)?
+    assert fresh.len() == 1
+    assert fresh[0].0 == "Hello there" && fresh[0].1 == "Hola, soldado"
+}
+
+test "validated base: merge_pairs overwrites by lowercase key, appends new, keeps order" {
+    let existing: Vec<(str, str)> = [("Hello there", "Hola viejo"), ("Old term", "Termino viejo")]
+    let fresh: Vec<(str, str)> = [("HELLO THERE", "Hola nuevo"), ("Thanks", "Gracias")]
+    let m = merge_pairs(existing, fresh)
+    assert m.len() == 3
+    assert m[0].0 == "Hello there" && m[0].1 == "Hola nuevo"
+    assert m[1].0 == "Old term" && m[1].1 == "Termino viejo"
+    assert m[2].0 == "Thanks" && m[2].1 == "Gracias"
+}
+
+test "validated base: load_validated_base reads pairs and degrades to empty when absent" {
+    provide { std.sys.MemFs } {
+        let absent = load_validated_base("/no/base.tsv")
+        assert match absent.lookup("x") { .None => true, .Some(_) => false }
+        std.sys.Fs.write("/base.tsv", std.bytes.of_str("Hello\tHola, soldado\n"))?
+        let m = load_validated_base("/base.tsv")
+        assert match m.lookup("hello") { .Some(v) => v == "Hola, soldado", .None => false }
+    }
+}
+
 test "glossary json parser reads nested pairs and dedups" {
     let j = "{\"skyrim.strings\": {\"123\": [\"Whiterun\", \"Carrera Blanca\"], \"124\": [\"Whiterun\", \"Carrera Blanca\"], \"125\": [\"Dragonborn\", \"Sangre de Drag\\u00f3n\"]}}"
     let pairs = parse_glossary_json(j)?

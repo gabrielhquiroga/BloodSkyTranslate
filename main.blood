@@ -76,7 +76,7 @@ fn usage() needs { std.sys.Stdio } {
     out("  strings-extract --game <Skyrim dir|Interface.bsa> --out <dir> [--all]\n")
     out("                                               extract official .strings/.dlstrings/.ilstrings tables (english+spanish, or --all)\n")
     out("  strings-find <plugin.esp>                    report localized flag and string tables/BSAs next to a plugin\n")
-    out("  strings-translate <plugin.esp|dir> --out <dir> [--lang spanish] [--glossary g.tsv] [--tsv progress.tsv]\n")
+    out("  strings-translate <plugin.esp|dir> --out <dir> [--lang spanish] [--glossary g.tsv] [--base validated.tsv] [--tsv progress.tsv]\n")
     out("            [--bridge URL] [--model NAME] [--chat NAME] [--decide NAME] [--limit N] [--no-llm] [--max-chunk N] [--d1 URL] [--d1-min-conf 0.55] [--no-d1]\n")
     out("                                               translate a plugin's localized string tables (EN + official ES) into <stem>_<lang> tables\n")
     out("  bsa-extract <archive.bsa> <folder/file> --out <path>\n")
@@ -102,10 +102,12 @@ fn usage() needs { std.sys.Stdio } {
     out("  dub run --mod-dir <dir> --out-dir <work> [--es-voices <dir>] [--game] [--plugin-esp] [--chat NAME]\n")
     out("            [--asr NAME] [--tts NAME] [--voice V] [--lang L] [--ffmpeg PATH] [--xwm-tool PATH] [--max-dev N] [--limit N]\n")
     out("            full pipeline inventory -> align -> translate -> voice -> package; resumable, skips official ES audio\n")
-    out("  translate --lines <l.tsv> [-o out.tsv] [--glossary glossary.tsv] [--bridge URL]\n")
+    out("  translate --lines <l.tsv> [-o out.tsv] [--glossary glossary.tsv] [--base validated.tsv] [--bridge URL]\n")
     out("            [--model NAME] [--chat NAME] [--limit N] [--no-llm] [--max-chunk N]\n")
     out("            [--d1 URL] [--decide NAME] [--d1-min-conf 0.55] [--no-d1]\n")
-    out("                                               AI pipeline: official glossary -> d1 filter -> LLM via Ollama/Basalt bridge\n")
+    out("                                               AI pipeline: glossary -> validated base -> ES filter -> opt-in d1 -> LLM\n")
+    out("  promote --lines <l.tsv> [--base validated.tsv]\n")
+    out("                                               accumulate resolved llm lines into the validated base (feedback loop)\n")
 }
 
 fn cmd_extract(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
@@ -1929,6 +1931,8 @@ fn translate_with(args: Vec<str>, lpath: str) -> u8 needs { std.sys.Env, std.sys
         let gt = try { std.sys.Fs.read_text(gpath)? } catch { _ => { err("translate: cannot read glossary $gpath\n"); return 1 } }
         try { load_glossary_tsv(gt)? } catch { _ => { err("translate: bad glossary file\n"); return 1 } }
     }
+    let bpath = arg_val(args, "--base") ?? "validated.tsv"
+    let base = load_validated_base(bpath)
     let outp = arg_val(args, "-o") ?? (arg_val(args, "--output") ?? lpath)
     let engine = match resolve_chat_engine(args) {
         .Some(e) => e,
@@ -1940,8 +1944,37 @@ fn translate_with(args: Vec<str>, lpath: str) -> u8 needs { std.sys.Env, std.sys
     let decide_engine = resolve_decide_engine(args)
     let d1_min_conf: f64 = std.num.parse_f64(arg_val(args, "--d1-min-conf") ?? "0.55") ?? 0.55
     let use_d1 = !has_flag(args, "--no-d1")
-    let stats = translate_lines(mut lines, glossary, engine, limit, no_llm, max_chunk, decide_engine, d1_min_conf, use_d1, outp)
-    out("glossary=${stats.glossary} code=${stats.code} filtered=${stats.filtered} llm=${stats.llm} failed=${stats.failed} pending=${stats.pending}\n")
+    let stats = translate_lines(mut lines, glossary, base, engine, limit, no_llm, max_chunk, decide_engine, d1_min_conf, use_d1, outp)
+    out("glossary=${stats.glossary} base=${stats.base} code=${stats.code} filtered=${stats.filtered} llm=${stats.llm} failed=${stats.failed} pending=${stats.pending}\n")
+    0
+}
+
+fn cmd_promote(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let lpath_flag = arg_val(args, "--lines") ?? ""
+    let pos = positionals(args)
+    let lpath = if !lpath_flag.is_empty() {
+        lpath_flag
+    } else if pos.len() >= 1 {
+        pos[0].clone()
+    } else {
+        ""
+    }
+    if lpath.is_empty() {
+        err("promote: need --lines <lines.tsv>\n")
+        return 1
+    }
+    let bpath = arg_val(args, "--base") ?? "validated.tsv"
+    let text = try { std.sys.Fs.read_text(lpath)? } catch { std.sys.IoError { .. } => { err("promote: cannot read ${lpath}\n"); return 1 }, std.Malformed { .. } => { err("promote: cannot read ${lpath}\n"); return 1 } }
+    let fresh = try { collect_validated(text)? } catch { std.Malformed { .. } => { err("promote: bad lines file\n"); return 1 }, std.Overflow { .. } => { err("promote: bad lines file\n"); return 1 } }
+    // best effort: an absent or broken base yields no existing pairs; the merge
+    // then simply writes the fresh ones.
+    let raw: Option<str> = try { .Some(std.sys.Fs.read_text(bpath)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    let existing: Vec<(str, str)> = match raw { .Some(t) => pairs_from_tsv(t), .None => [] }
+    let merged = merge_pairs(existing, fresh)
+    let total = merged.len()
+    let applied = fresh.len()
+    try { std.sys.Fs.write(bpath, std.bytes.of_str(pairs_to_tsv(merged)))? } catch { std.sys.IoError { .. } => { err("promote: cannot write ${bpath}\n"); return 1 } }
+    out("validated base: ${applied} lines applied, ${total} total -> ${bpath}\n")
     0
 }
 
@@ -1964,6 +1997,8 @@ fn cmd_strings_translate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
         let gt = try { std.sys.Fs.read_text(gpath)? } catch { _ => { err("strings-translate: cannot read glossary $gpath\n"); return 1 } }
         try { load_glossary_tsv(gt)? } catch { _ => { err("strings-translate: bad glossary file\n"); return 1 } }
     }
+    let bpath = arg_val(args, "--base") ?? "validated.tsv"
+    let base = load_validated_base(bpath)
     let lang = std.text.ascii_lower_str(arg_val(args, "--lang") ?? "spanish")
     let engine = match resolve_chat_engine(args) {
         .Some(e) => e,
@@ -1977,7 +2012,7 @@ fn cmd_strings_translate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
     let use_d1 = !has_flag(args, "--no-d1")
     let tsv = arg_val(args, "--tsv") ?? ""
     let r: StransOut = try {
-        strings_translate(src, outp, lang, glossary, engine, limit, no_llm, max_chunk, decide_engine, d1_min_conf, use_d1, tsv)?
+        strings_translate(src, outp, lang, glossary, base, engine, limit, no_llm, max_chunk, decide_engine, d1_min_conf, use_d1, tsv)?
     } catch {
         std.sys.IoError { .. } => {
             err("strings-translate: I/O error reading the source string tables\n")
@@ -1993,7 +2028,7 @@ fn cmd_strings_translate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
         },
     }
     let st = r.stats
-    out("official=${r.official} glossary=${st.glossary} code=${st.code} filtered=${st.filtered} llm=${st.llm} failed=${st.failed} pending=${st.pending}\n")
+    out("official=${r.official} glossary=${st.glossary} base=${st.base} code=${st.code} filtered=${st.filtered} llm=${st.llm} failed=${st.failed} pending=${st.pending}\n")
     out("tables written: ${r.written}\n")
     for p in r.paths {
         out("  $p\n")
@@ -2053,6 +2088,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         cmd_glossary(args)
     } else if cmd == "translate" {
         cmd_translate(args)
+    } else if cmd == "promote" {
+        cmd_promote(args)
     } else if cmd == "engines" {
         cmd_engines(args)
     } else if cmd == "asr" {

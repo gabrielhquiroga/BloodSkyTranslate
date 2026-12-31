@@ -1,4 +1,5 @@
 .blood/
+engines.json
 *.exe
 *.dll
 *.pdb

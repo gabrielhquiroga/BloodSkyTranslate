@@ -4,6 +4,7 @@ namespace blood_sky_translate
 /// Pipeline counters.
 pub struct TranslateStats {
     glossary: u64,
+    base: u64,
     code: u64,
     filtered: u64,
     llm: u64,
@@ -101,15 +102,17 @@ pub const D1_MAX_TEXT_LEN: u64 = 400
 ///  0. pure Papyrus code lines (protected keywords/functions only) are marked `code` and
 ///     never reach any model
 ///  1. exact official glossary hit -> status `glossary`
-///  2. deterministic Spanish filter (empirical tier, no model): >= 2 Spanish
+///  2. validated-base hit (feedback loop fed by `promote`) -> status `base`,
+///     no model call
+///  3. deterministic Spanish filter (empirical tier, no model): >= 2 Spanish
 ///     function words and no English counter words -> status `already_es`
-///  3. opt-in decision engine (--decide / --d1 / defaults.decide): confident
+///  4. opt-in decision engine (--decide / --d1 / defaults.decide): confident
 ///     keep/identifier/already_spanish/gibberish outcomes are marked
 ///     `keep` / `skip` / `already_es` and never reach the LLM
-///  4. the rest go to the LLM (chunked + QA) -> status `llm`
+///  5. the rest go to the LLM (chunked + QA) -> status `llm`
 /// Saves progress to `out_path` every 25 processed lines and at the end.
-pub fn translate_lines(mut lines: Vec<Line>, glossary: Map<str, str>, engine: EngineProfile, limit: u64, no_llm: bool, max_chunk: u64, decide_engine: Option<EngineProfile>, d1_min_conf: f64, use_d1: bool, out_path: str) -> TranslateStats needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let stats = TranslateStats { glossary: 0, code: 0, filtered: 0, llm: 0, failed: 0, pending: 0 }
+pub fn translate_lines(mut lines: Vec<Line>, glossary: Map<str, str>, base: Map<str, str>, engine: EngineProfile, limit: u64, no_llm: bool, max_chunk: u64, decide_engine: Option<EngineProfile>, d1_min_conf: f64, use_d1: bool, out_path: str) -> TranslateStats needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let stats = TranslateStats { glossary: 0, base: 0, code: 0, filtered: 0, llm: 0, failed: 0, pending: 0 }
     let processed: u64 = 0
     let since_save: u64 = 0
     let d1_active = use_d1 && decide_engine.is_some()
@@ -138,7 +141,16 @@ pub fn translate_lines(mut lines: Vec<Line>, glossary: Map<str, str>, engine: En
                 .None => {
                     let trimmed = src.trim()
                     let handled = false
-                    if looks_spanish(trimmed) {
+                    match glossary_lookup(base, src) {
+                        .Some(es) => {
+                            lines[i].target = es
+                            lines[i].status = "base"
+                            stats.base += 1
+                            handled = true
+                        }
+                        .None => {}
+                    }
+                    if !handled && looks_spanish(trimmed) {
                         lines[i].status = "already_es"
                         lines[i].target = ""
                         stats.filtered += 1
