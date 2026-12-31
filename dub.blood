@@ -856,7 +856,9 @@ pub fn wav_is_silent(data: [u8]) -> bool {
 
 /// Duration-control plan: Some(percent) when the synthesized line deviates from
 /// the original beyond ±max_dev_pct (percent of the original duration, clamped
-/// to the atempo filter range 50..200); None when the synthesis already fits.
+/// to the natural atempo range 80..130: beyond ±30% the speech starts to sound
+/// rushed or stretched, so the longer/shorter take is kept instead); None when
+/// the synthesis already fits.
 pub fn atempo_plan(orig_ms: u64, synth_ms: u64, max_dev_pct: u64) -> Option<u64> {
     if orig_ms == 0 {
         return .None
@@ -865,10 +867,10 @@ pub fn atempo_plan(orig_ms: u64, synth_ms: u64, max_dev_pct: u64) -> Option<u64>
     if ratio_pct + max_dev_pct >= 100 && ratio_pct <= 100 + max_dev_pct {
         return .None
     }
-    let clamped: u64 = if ratio_pct < 50 {
-        50
-    } else if ratio_pct > 200 {
-        200
+    let clamped: u64 = if ratio_pct < 80 {
+        80
+    } else if ratio_pct > 130 {
+        130
     } else {
         ratio_pct
     }
@@ -1794,12 +1796,13 @@ test "wav_duration_ms reads fmt byte rate and data size" {
     assert wav_duration_ms(std.bytes.Bytes.into_vec(b3)).is_none()
 }
 
-test "atempo_plan fits, deviates and clamps" {
+test "atempo_plan fits, deviates and clamps to the natural range" {
     assert atempo_plan(1000, 1050, 20).is_none()
     assert atempo_plan(1000, 950, 20).is_none()
-    assert atempo_plan(1000, 1500, 20) == .Some(150)
-    assert atempo_plan(1000, 300, 20) == .Some(50)
-    assert atempo_plan(1000, 5000, 20) == .Some(200)
+    assert atempo_plan(1000, 1250, 20) == .Some(125)
+    assert atempo_plan(1000, 1500, 20) == .Some(130)
+    assert atempo_plan(1000, 300, 20) == .Some(80)
+    assert atempo_plan(1000, 5000, 20) == .Some(130)
     assert atempo_plan(0, 500, 20).is_none()
 }
 
