@@ -149,7 +149,15 @@ Igual patron para TTS/clon local (`tts_process`): el script del usuario recibe `
 
 En Windows, `whisper_local`/`tts_process` lanzan el proceso directo (CreateProcess), que **no ejecuta `.cmd` por si solo**: configurar `"command": "cmd.exe"` y `"args": ["/c", "<ruta absoluta al wrapper.cmd>", "{input}", "{output}", "{lang}"]` (o el equivalente para `tts_process`).
 
-Instalacion local de referencia (probada en RTX 5060 Ti 16 GB): **Qwen3-TTS-12Hz-1.7B-Base** (Apache-2.0, clonacion con ~3 s de audio, 24 kHz, 10 idiomas incluido español) en `C:\dev\qwen3-tts` (venv Python 3.12 + torch cu128; pesos ~4.3 GB en el cache de HF) con el wrapper `run_tts.py` (contrato `--text --out --ref --lang --model`; tolera `--ref` colgante y usa `x_vector_only_mode` cuando no hay transcript de la referencia). Perfil: ver `engines.example.json` (`local-clone-tts`). Costo medido: carga ~14 s por invocacion (proceso por linea) y generacion ~13 s por 3 s de audio sin flash-attn; el `dub voice` completo de una linea (pick_best_es_ref + TTS + atempo) tardo ~54 s.
+Instalacion local de referencia (probada en RTX 5060 Ti 16 GB): **Qwen3-TTS-12Hz-1.7B-Base** (Apache-2.0, clonacion con ~3 s de audio, 24 kHz, 10 idiomas incluido español) en `C:\dev\qwen3-tts` (venv Python 3.12 + torch cu128; pesos ~4.3 GB en el cache de HF) con el wrapper `run_tts.py` (contrato `--text --out --ref --lang --model`; tolera `--ref` colgante y usa `x_vector_only_mode` cuando no hay transcript de la referencia). Perfil: ver `engines.example.json` (`local-clone-tts`).
+
+Para evitar cargar el modelo en cada linea, `C:\dev\qwen3-tts\server.py` lo mantiene cargado y responde `POST /generate` (`run_tts.py` lo usa solo si esta en `http://127.0.0.1:8091`, si no genera in-process):
+
+```powershell
+C:\dev\qwen3-tts\.venv\Scripts\python.exe C:\dev\qwen3-tts\server.py   # deja el modelo cargado (ocupa VRAM; pararlo con Stop-Process)
+```
+
+Medido: in-process ~45 s por linea (carga ~14 s + gen ~13 s por 3 s de audio, sin flash-attn); con el server, ~20 s por linea (prompt de clonacion cacheado por referencia). 3 lineas de Alternate Start (`maleguard`): 65 s total, `ok=3/3` (una con `atempo 2.00` por desvio de duracion).
 
 ## Dubbing (mods con audio propio)
 
