@@ -1,5 +1,5 @@
 ﻿Package {
     name: "blood_sky_translate"
-    version: "0.5.0"
+    version: "0.5.1"
     entry: "blood_sky_translate.main"
 }

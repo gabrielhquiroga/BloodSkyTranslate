@@ -6,6 +6,7 @@ Escrita en **Blood** (`anomalyco/blood`, probada con v0.0.28). Reemplaza al cami
 
 ## Estado
 
+- `v0.5.1` — d1 opcional + tier determinista (decision del usuario, 2026-12-30): el motor de decisiones queda sin default interno (se activa con `--decide`/`--d1`/`defaults.decide`); lo que el juego ya mapea se resuelve sin modelos (glosario oficial + filtro de codigo + nuevo filtro español conservador `already_es`: >= 2 palabras funcion españolas y ninguna inglesa contraria). `translate` y `strings-translate` comparten el mismo `translate_lines`.
 - `v0.5.0` — capa de motores + modulo de dubbing:
   - `engines.json` con perfiles por capability (chat / decide / asr / tts / clone): adapters de protocolo estandar (`ollama_chat`, `openai_chat`, `anthropic_chat`, `systemone_decide`, `openai_asr`, `whisper_local`, `elevenlabs_asr`, `deepgram_asr`, `openai_tts`, `elevenlabs_tts`, `cartesia_tts`, `tts_process`, `elevenlabs_clone`); la key vive solo como nombre de variable de entorno (`api_key_env`), nunca en el archivo ni en argv; resolucion flag > `defaults.<cap>` > default interno; sin config el comportamiento es identico a v0.4.0;
   - transporte HTTP centralizado en `http.blood` (curl con archivo `-K` temporal para que las keys no pasen por argv, multipart, subida/descarga binaria);
@@ -58,24 +59,25 @@ Escrita en **Blood** (`anomalyco/blood`, probada con v0.0.28). Reemplaza al cami
 
 Para cada linea con `status=todo`:
 
-0. **Filtro de codigo protegido** (`protect.blood`): si la linea esta compuesta solo por palabras protegidas (keywords de Papyrus, funciones nativas tipo `setav`/`playgamebark` de la lista EET `TB_FonctionsSkyrim`), numeros, identificadores (`algo.setav`, `mi_var`, `skyrim.esm`) o marcadores de descompilador (`::x`), queda `status=code` con `target` vacio y no llama a ningun modelo. Los comentarios (`; ...`) se ignoran; una sola palabra comun ("Start", "None") pasa al modelo de decisiones, que es mas seguro para prose.
+0. **Filtro de codigo protegido** (`protect.blood`): si la linea esta compuesta solo por palabras protegidas (keywords de Papyrus, funciones nativas tipo `setav`/`playgamebark` de la lista EET `TB_FonctionsSkyrim`), numeros, identificadores (`algo.setav`, `mi_var`, `skyrim.esm`) o marcadores de descompilador (`::x`), queda `status=code` con `target` vacio y no llama a ningun modelo. Los comentarios (`; ...`) se ignoran; una sola palabra comun ("Start", "None") pasa al siguiente filtro, que es mas seguro para prose.
 1. **Glosario exacto** (case/space insensitive): `status=glossary`, `target=es`. No llama a ningun modelo.
-2. **Modelo de decisiones d1-2B** (solo lineas de hasta 400 bytes): si la accion no es `translate` y la confianza >= `--d1-min-conf` (default `0.55`):
+2. **Filtro español determinista** (tier empirico, sin modelo): si la linea tiene >= 2 palabras funcion españolas y ninguna inglesa contraria, queda `status=already_es` con `target` vacio (regla conservadora: un falso negativo solo cuesta una llamada al LLM; un falso positivo dejaria ingles sin traducir).
+3. **Motor de decisiones (opt-in)**: solo si lo configuraste (`--decide <nombre>`, `--d1 <url>` o `defaults.decide`); sin configuracion, el pipeline no intenta ningun pre-filtro con modelo. Con motor activo (lineas de hasta 400 bytes), si la accion no es `translate` y la confianza >= `--d1-min-conf` (default `0.55`):
    - `keep` (nombre propio de persona/criatura) -> `status=keep`
    - `identifier` o `gibberish` -> `status=skip`
    - `already_spanish` -> `status=already_es`
    
-   Estas lineas quedan con `target` vacio y el parche las deja intactas. Si la accion es `translate` o la confianza es baja, la linea sigue al LLM. Si el servidor d1 no responde, se avisa una vez y se continua sin pre-filtro.
-3. **LLM** (puente Ollama `:11435` -> Basalt `:8081`, modelo `qwen4-basalt`): chunking + QA + reintentos -> `status=llm`.
+   Estas lineas quedan con `target` vacio y el parche las deja intactas. Si la accion es `translate` o la confianza es baja, la linea sigue al LLM. Si el motor configurado no responde, se avisa una vez y se continua sin pre-filtro.
+4. **LLM** (puente Ollama `:11435` -> Basalt `:8081`, modelo `qwen4-basalt`): chunking + QA + reintentos -> `status=llm`.
 
 `status` posibles: `todo`, `glossary`, `code`, `keep`, `skip`, `already_es`, `llm` (mas `official` en `strings-translate`, para entradas prefilladas con la traducccion ES oficial del juego). El comando `patch` ignora cualquier linea sin `target` o con `target == source`.
 
-`--no-llm` corre solo los pasos 1-2 (glosario + filtro d1) y deja el resto en `todo`; una segunda corrida sin `--no-llm` manda al LLM unicamente lo que queda pendiente.
+`--no-llm` corre solo los pasos 1-3 (glosario + filtro español + motor de decisiones si esta configurado) y deja el resto en `todo`; una segunda corrida sin `--no-llm` manda al LLM unicamente lo que queda pendiente.
 
 ### Levantar los modelos locales (opcional)
 
 - **Puente + Basalt**: `basalt` en `:8081` y `basalt-ollama-bridge.py` en `:11435` (ya en el arranque de la PC).
-- **Modelo de decisiones d1-2B** (no se levanta solo):
+- **Modelo de decisiones d1-2B** (opt-in: solo si lo activas con `--decide`/`--d1`/`defaults.decide`; no se levanta solo ni se intenta por defecto):
 
 ```powershell
 C:\dev\llama.cpp\llama-server.exe -m C:\dev\cache\models\d1-2b-gguf\d1-2B-Q8_0.gguf `
@@ -84,7 +86,7 @@ C:\dev\llama.cpp\llama-server.exe -m C:\dev\cache\models\d1-2b-gguf\d1-2B-Q8_0.g
 
 ## Motores (`engines.json`)
 
-Toda la inferencia (chat, decisiones, ASR, TTS y clonacion) se elige por perfiles: ningun proveedor esta hardcodeado, cualquier API de terceros con protocolo estandar funciona. Config: `--engines <path>` o `engines.json` en el cwd; si no existe, rigen los defaults internos (comportamiento identico a v0.4.0).
+Toda la inferencia (chat, decisiones, ASR, TTS y clonacion) se elige por perfiles: ningun proveedor esta hardcodeado, cualquier API de terceros con protocolo estandar funciona. Config: `--engines <path>` o `engines.json` en el cwd; si no existe, rigen los defaults internos (chat = puente Ollama/Basalt, identico a v0.4.0). Desde la decision del usuario del 2026-12-30 el **motor de decisiones es opt-in**: sin `--decide`/`--d1`/`defaults.decide` el pipeline no intenta ningun pre-filtro con modelo (lo que el juego ya mapea se resuelve determinista: glosario oficial + filtro de codigo + filtro español).
 
 ```json
 {
@@ -96,7 +98,7 @@ Toda la inferencia (chat, decisiones, ASR, TTS y clonacion) se elige por perfile
     { "name": "openai-tts", "adapter": "openai_tts", "url": "https://api.openai.com/v1", "model": "gpt-4o-mini-tts", "voice": "alloy", "api_key_env": "OPENAI_API_KEY" },
     { "name": "local-clone-tts", "adapter": "tts_process", "command": "run_tts.ps1", "args": ["--text", "{text}", "--out", "{out}", "--ref", "{ref}", "--lang", "{lang}"] }
   ],
-  "defaults": { "chat": "ollama", "decide": "d1", "tts": "local-clone-tts" }
+  "defaults": { "chat": "ollama", "tts": "local-clone-tts" }
 }
 ```
 
@@ -105,14 +107,14 @@ Adapters por capability:
 | Capability | Adapters |
 |---|---|
 | chat | `ollama_chat`, `openai_chat`, `anthropic_chat` |
-| decide | `systemone_decide` (d1-2B nativo) o cualquier adapter de chat |
+| decide | `systemone_decide` (d1-2B nativo) o cualquier adapter de chat (opt-in) |
 | asr | `openai_asr`, `elevenlabs_asr`, `deepgram_asr`, `whisper_local` |
 | tts | `openai_tts`, `elevenlabs_tts`, `cartesia_tts`, `tts_process` |
 | clone | `elevenlabs_clone` |
 
 - `url` es la URL base del servidor; el adapter agrega la ruta del endpoint (si la URL ya termina en esa ruta, no la duplica).
 - Las keys solo se guardan como **nombre** de variable de entorno (`api_key_env`); el archivo nunca contiene la key y esta no aparece en argv (los headers de curl van por un archivo `-K` temporal en `%TEMP%`). Si la variable falta o esta vacia: un warning y se continua (chat/decide) o error claro (asr/tts).
-- Resolucion por capability: flag CLI (`--chat`, `--decide`, `--asr`, `--tts`, `--clone`) > `defaults.<cap>` > default interno. Los flags legacy `--bridge`/`--model`/`--d1` son override directo y mandan sobre todo.
+- Resolucion por capability: flag CLI (`--chat`, `--decide`, `--asr`, `--tts`, `--clone`) > `defaults.<cap>` > default interno. Los flags legacy `--bridge`/`--model`/`--d1` son override directo y mandan sobre todo. Excepcion: `decide` no tiene default interno (opt-in desde 2026-12-30); sin configuracion, el pre-filtro con modelo esta simplemente apagado.
 - `engines.example.json` en la raiz del repo: 13 perfiles de ejemplo que cubren todas las capabilities.
 - `skytr engines list` muestra perfiles y defaults (nunca keys); `skytr engines test <name>` hace una llamada minima de diagnostico.
 
