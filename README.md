@@ -1,11 +1,12 @@
 ﻿# BloodSkyTranslate (`skytr`)
 
-Herramienta de linea de comandos para traducir mods de Skyrim SE/Anniversary (ESP/ESM/ESL) del ingles al espanol: extrae los textos, los traduce con glosario oficial + modelo de decisiones + LLM local, parchea el plugin sin pasar por EET y verifica que la estructura quede intacta. Desde v0.5.0 incluye una capa de motores configurable (`engines.json`: chat, decisiones, ASR, TTS y clonacion por perfiles) y un modulo de **dubbing** para mods con audio propio (inventario, alineacion ASR, sintetizacion ES con clon y control de duracion, empaquetado FUZ listo como mod MO2).
+Herramienta de linea de comandos para traducir mods de Skyrim SE/Anniversary (ESP/ESM/ESL) del ingles al espanol: extrae los textos, los traduce con glosario oficial + base validada + modelo de decisiones + LLM local, parchea el plugin sin pasar por EET y verifica que la estructura quede intacta. Desde v0.5.0 incluye una capa de motores configurable (`engines.json`: chat, decisiones, ASR, TTS y clonacion por perfiles) y un modulo de **dubbing** para mods con audio propio (inventario, alineacion ASR, sintetizacion ES con clon y control de duracion, empaquetado FUZ listo como mod MO2).
 
 Escrita en **Blood** (`anomalyco/blood`, probada con v0.0.28). Reemplaza al camino Python/EET para el parcheo de ESP; los scripts viejos de `E:\projects\scripts\` (`patch_esp_text.py`, `verify_esp_translation.py`, `translate_es_llm.py`, `basalt-ollama-bridge.py`) quedan como referencia y para flujos historicos.
 
 ## Estado
 
+- `v0.6.0` — base validada (feedback loop estilo EET, decisión del usuario 2026-12-30): `skytr promote --lines <l.tsv>` acumula las líneas resueltas (`status=llm` con target) en la base validada (TSV source→target, mismo formato que el glosario; dedupe por source en minúsculas, latest-wins, orden existente preservado). `translate`/`strings-translate` la consultan con `--base` (default `validated.tsv` del cwd): hit exacto → `status=base` sin llamada a modelo; base ausente o ilegible degrada a vacío. Además, el `engines.json` del cwd (gitignoreado) permite defaults personales: en la PC del usuario `defaults.decide: "d1"` deja el pre-filtro prendido por defecto sin cambiar el opt-in del producto.
 - `v0.5.1` — d1 opcional + tier determinista (decision del usuario, 2026-12-30): el motor de decisiones queda sin default interno (se activa con `--decide`/`--d1`/`defaults.decide`); lo que el juego ya mapea se resuelve sin modelos (glosario oficial + filtro de codigo + nuevo filtro español conservador `already_es`: >= 2 palabras funcion españolas y ninguna inglesa contraria). `translate` y `strings-translate` comparten el mismo `translate_lines`.
 - `v0.5.0` — capa de motores + modulo de dubbing:
   - `engines.json` con perfiles por capability (chat / decide / asr / tts / clone): adapters de protocolo estandar (`ollama_chat`, `openai_chat`, `anthropic_chat`, `systemone_decide`, `openai_asr`, `whisper_local`, `elevenlabs_asr`, `deepgram_asr`, `openai_tts`, `elevenlabs_tts`, `cartesia_tts`, `tts_process`, `elevenlabs_clone`); la key vive solo como nombre de variable de entorno (`api_key_env`), nunca en el archivo ni en argv; resolucion flag > `defaults.<cap>` > default interno; sin config el comportamiento es identico a v0.4.0;
@@ -42,7 +43,7 @@ Escrita en **Blood** (`anomalyco/blood`, probada con v0.0.28). Reemplaza al cami
 | `bsa.blood` | Lector de archivos BSA v105 de Skyrim SE (directorio por rangos sin leer todo el archivo, extraccion de un archivo, BSA comprimidos). Los textos oficiales viven en `Data\Skyrim - Interface.bsa`, `_ResourcePack.bsa` y los BSA de CC, carpeta `strings`. |
 | `lz4.blood` | Decodificador LZ4 frame + block (formato de los BSA v105 comprimidos: `u32 tamano_original` + frame LZ4; el `size` del record es el tamano almacenado). |
 | `strings.blood` | Parser y serializador de `.strings` (zstring) y `.dlstrings`/`.ilstrings` (u32 len + bytes) (`parse_strings_table`/`write_strings_table`), emparejamiento EN/ES por ID, glosario oficial desde BSA/carpeta, lectura de tablas companion (`companion_table_rows`), y descubrimiento de tablas junto a un plugin (BSA con cualquier sufijo + carpeta `strings` suelta) y flag `Localized` del TES4. |
-| `glossary.blood` | Conversion del JSON historico (`skyrim-glossary.json`) a TSV deduplicado y lookup insensible a mayusculas/espacios. |
+| `glossary.blood` | Conversion del JSON historico (`skyrim-glossary.json`) a TSV deduplicado y lookup insensible a mayusculas/espacios; base validada del feedback loop (`pairs_from_tsv`, `collect_validated`, `merge_pairs`, `load_validated_base`). |
 | `decide.blood` | Modelo de decisiones: cliente d1-2B nativo (`/v1/systemone`) y cualquier adapter de chat como decide (prompt de una sola pregunta JSON, parseo tolerante): `action` (translate / keep / identifier / already_spanish / gibberish) y `kind` (dialogue / interface / name / book / identifier / none). |
 | `http.blood` | Transporte HTTP generico (`curl.exe`): POST JSON con headers extra (archivo `-K` temporal en `%TEMP%` para que la API key no aparezca en argv), multipart, subida binaria y descarga binaria; armado de URL con/sin ruta de endpoint y extractores JSON por protocolo. |
 | `engines.blood` | Config de motores `engines.json`: perfiles (`name`, `adapter`, `url`, `model`, `api_key_env`, `voice`, `command`, `args`), mapeo adapter->capability, resolucion flag > `defaults.<cap>` > interno con los legacy `--bridge`/`--model`/`--d1` como override directo; nunca guarda keys. |
@@ -52,7 +53,7 @@ Escrita en **Blood** (`anomalyco/blood`, probada con v0.0.28). Reemplaza al cami
 | `dub.blood` | Modulo de dubbing: inventario (scan + cadena MAST estilo xEdit + resolucion de texto INFO), FUZ (`parse_fuz`/`build_fuz`), decodificacion XWM (ffmpeg), alineacion ASR, voz ES (referencia por voice type + `atempo`), empaquetado (encoder externo + cabecera FUZE) y traduccion por linea con presupuesto de duracion. |
 | `chunk.blood` | Chunking lossless (corta por linea/fin de oracion, y por tags/palabras si un atomo excede el limite) + QA: tags `<...>`, `[pagebreak]`, llaves, placeholders `%s/%d/%.1f`, cantidad de lineas, ratio de longitud, `U+FFFD`, y recorte de `</p>` de mas. |
 | `bridge.blood` | Cliente del puente Ollama-compatible (`POST /api/chat`) reusando el transporte de `http.blood`; prompts `QUERY`/`QUERY_HTML` estrictos estilo EET: tool `buscar_termino`, etiquetas/marcadores intactos en orden y cantidad, misma cantidad de lineas, sin puntuacion/comillas/espacios extra, solo la traduccion. |
-| `pipeline.blood` | Traduce cada linea `todo`: filtro de codigo protegido (`code`) -> glosario exacto -> filtro d1 -> LLM con chunking, QA y hasta 3 reintentos por chunk. Guarda progreso cada 25 lineas y al final. |
+| `pipeline.blood` | Traduce cada linea `todo`: filtro de codigo protegido (`code`) -> glosario exacto -> base validada (`base`) -> filtro español -> d1 opt-in -> LLM con chunking, QA y hasta 3 reintentos por chunk. Guarda progreso cada 25 lineas y al final. |
 | `main.blood` | CLI (`skytr`). |
 
 ## Pipeline de traduccion
@@ -61,18 +62,19 @@ Para cada linea con `status=todo`:
 
 0. **Filtro de codigo protegido** (`protect.blood`): si la linea esta compuesta solo por palabras protegidas (keywords de Papyrus, funciones nativas tipo `setav`/`playgamebark` de la lista EET `TB_FonctionsSkyrim`), numeros, identificadores (`algo.setav`, `mi_var`, `skyrim.esm`) o marcadores de descompilador (`::x`), queda `status=code` con `target` vacio y no llama a ningun modelo. Los comentarios (`; ...`) se ignoran; una sola palabra comun ("Start", "None") pasa al siguiente filtro, que es mas seguro para prose.
 1. **Glosario exacto** (case/space insensitive): `status=glossary`, `target=es`. No llama a ningun modelo.
-2. **Filtro español determinista** (tier empirico, sin modelo): si la linea tiene >= 2 palabras funcion españolas y ninguna inglesa contraria, queda `status=already_es` con `target` vacio (regla conservadora: un falso negativo solo cuesta una llamada al LLM; un falso positivo dejaria ingles sin traducir).
-3. **Motor de decisiones (opt-in)**: solo si lo configuraste (`--decide <nombre>`, `--d1 <url>` o `defaults.decide`); sin configuracion, el pipeline no intenta ningun pre-filtro con modelo. Con motor activo (lineas de hasta 400 bytes), si la accion no es `translate` y la confianza >= `--d1-min-conf` (default `0.55`):
+2. **Base validada** (feedback loop de `promote`, estilo BDD de EET): hit exacto en `validated.tsv` (case/space insensitive) → `status=base` con `target`, sin llamada a modelo; si el archivo falta o esta ilegible, degrada a vacío y la linea sigue.
+3. **Filtro español determinista** (tier empirico, sin modelo): si la linea tiene >= 2 palabras funcion españolas y ninguna inglesa contraria, queda `status=already_es` con `target` vacio (regla conservadora: un falso negativo solo cuesta una llamada al LLM; un falso positivo dejaria ingles sin traducir).
+4. **Motor de decisiones (opt-in)**: solo si lo configuraste (`--decide <nombre>`, `--d1 <url>` o `defaults.decide`); sin configuracion, el pipeline no intenta ningun pre-filtro con modelo. Con motor activo (lineas de hasta 400 bytes), si la accion no es `translate` y la confianza >= `--d1-min-conf` (default `0.55`):
    - `keep` (nombre propio de persona/criatura) -> `status=keep`
    - `identifier` o `gibberish` -> `status=skip`
    - `already_spanish` -> `status=already_es`
    
    Estas lineas quedan con `target` vacio y el parche las deja intactas. Si la accion es `translate` o la confianza es baja, la linea sigue al LLM. Si el motor configurado no responde, se avisa una vez y se continua sin pre-filtro.
-4. **LLM** (puente Ollama `:11435` -> Basalt `:8081`, modelo `qwen4-basalt`): chunking + QA + reintentos -> `status=llm`.
+5. **LLM** (puente Ollama `:11435` -> Basalt `:8081`, modelo `qwen4-basalt`): chunking + QA + reintentos -> `status=llm`.
 
-`status` posibles: `todo`, `glossary`, `code`, `keep`, `skip`, `already_es`, `llm` (mas `official` en `strings-translate`, para entradas prefilladas con la traducccion ES oficial del juego). El comando `patch` ignora cualquier linea sin `target` o con `target == source`.
+`status` posibles: `todo`, `glossary`, `base`, `code`, `keep`, `skip`, `already_es`, `llm` (mas `official` en `strings-translate`, para entradas prefilladas con la traducccion ES oficial del juego). El comando `patch` ignora cualquier linea sin `target` o con `target == source`.
 
-`--no-llm` corre solo los pasos 1-3 (glosario + filtro español + motor de decisiones si esta configurado) y deja el resto en `todo`; una segunda corrida sin `--no-llm` manda al LLM unicamente lo que queda pendiente.
+`--no-llm` corre solo los pasos 1-4 (glosario + base validada + filtro español + motor de decisiones si esta configurado) y deja el resto en `todo`; una segunda corrida sin `--no-llm` manda al LLM unicamente lo que queda pendiente.
 
 ### Levantar los modelos locales (opcional)
 
@@ -87,6 +89,8 @@ C:\dev\llama.cpp\llama-server.exe -m C:\dev\cache\models\d1-2b-gguf\d1-2B-Q8_0.g
 ## Motores (`engines.json`)
 
 Toda la inferencia (chat, decisiones, ASR, TTS y clonacion) se elige por perfiles: ningun proveedor esta hardcodeado, cualquier API de terceros con protocolo estandar funciona. Config: `--engines <path>` o `engines.json` en el cwd; si no existe, rigen los defaults internos (chat = puente Ollama/Basalt, identico a v0.4.0). Desde la decision del usuario del 2026-12-30 el **motor de decisiones es opt-in**: sin `--decide`/`--d1`/`defaults.decide` el pipeline no intenta ningun pre-filtro con modelo (lo que el juego ya mapea se resuelve determinista: glosario oficial + filtro de codigo + filtro español).
+
+El `engines.json` del cwd esta **gitignoreado**: es la forma de tener defaults personales sin cambiar el repo para quien clona. Por ejemplo, con un perfil `d1` (`systemone_decide`, `http://127.0.0.1:8084`) y `defaults.decide: "d1"`, el pre-filtro queda prendido por defecto en tu PC; si el servidor esta caido, un warning y se continua.
 
 ```json
 {
@@ -185,13 +189,14 @@ skytr glossary-build --strings-dir <extracted dir> -o <glossary.tsv>
 skytr strings-extract --game <Skyrim dir|Interface.bsa> --out <dir> [--all]
 skytr strings-find <plugin.esp>                               # flag Localized + tablas/BSAs encontrados junto al plugin
 skytr strings-translate <plugin.esp|dir> --out <dir>          # traduce tablas de strings (plugin localizado o carpeta con tablas extraidas)
-                [--lang spanish] [--glossary g.tsv] [--tsv progress.tsv] [--bridge URL] [--model NAME] [--chat NAME] [--decide NAME]
+                [--lang spanish] [--glossary g.tsv] [--base validated.tsv] [--tsv progress.tsv] [--bridge URL] [--model NAME] [--chat NAME] [--decide NAME]
                 [--limit N] [--no-llm] [--max-chunk N] [--d1 URL] [--d1-min-conf 0.55] [--no-d1]
 skytr bsa-extract <archive.bsa> <folder/file> --out <path>    # extrae un archivo (BSA comprimido LZ4 incluido)
 skytr glossary <glossary.tsv> <term> [--limit N]
-skytr translate --lines <lines.tsv> [-o out.tsv] [--glossary glossary.tsv] [--bridge URL]
+skytr translate --lines <lines.tsv> [-o out.tsv] [--glossary glossary.tsv] [--base validated.tsv] [--bridge URL]
                 [--model NAME] [--chat NAME] [--decide NAME] [--limit N] [--no-llm] [--max-chunk N]
                 [--d1 URL] [--d1-min-conf 0.55] [--no-d1]
+skytr promote --lines <lines.tsv> [--base validated.tsv]   # acumula las lineas resueltas en la base validada (feedback loop)
 skytr patch --original <orig.esp> --lines <l.tsv> --output <out.esp> [--fix-punct]
 skytr verify --original <a.esp> --translated <b.esp> [--show N]
 skytr bridge-test ["texto"] [--bridge URL] [--model M]   # diagnostico del puente LLM
@@ -210,7 +215,7 @@ skytr dub run --mod-dir <dir> --out-dir <work> [--es-voices] [--game] [--plugin-
                 [--chat] [--asr] [--tts] [--voice] [--lang] [--ffmpeg] [--xwm-tool] [--max-dev N] [--limit N]
 ```
 
-Defaults: `--bridge http://127.0.0.1:11435/api/chat`, `--model qwen4-basalt`, `--max-chunk 1500`, `--limit 0` (sin limite), `--d1 http://127.0.0.1:8084/v1/systemone`, `--d1-min-conf 0.55`, `--lang spanish`. `--limit` cuenta lineas procesadas; `--no-d1` desactiva el pre-filtro. Sin `engines.json` rigen estos defaults internos (identico a v0.4.0); con perfiles, la resolucion es flag > `defaults.<cap>` > default interno (ver Motores). En `strings-translate`, `--tsv` recibe el progreso (si se omite, un scratch en `%TEMP%`); con un plugin localizado solo se traducen los IDs que el plugin referencia realmente (la tabla de salida incluye todas las entradas EN).
+Defaults: `--bridge http://127.0.0.1:11435/api/chat`, `--model qwen4-basalt`, `--max-chunk 1500`, `--limit 0` (sin limite), `--d1 http://127.0.0.1:8084/v1/systemone`, `--d1-min-conf 0.55`, `--lang spanish`, `--base validated.tsv` (cwd). `--limit` cuenta lineas procesadas; `--no-d1` desactiva el pre-filtro. Sin `engines.json` rigen estos defaults internos (identico a v0.4.0); con perfiles, la resolucion es flag > `defaults.<cap>` > default interno (ver Motores). En `strings-translate`, `--tsv` recibe el progreso (si se omite, un scratch en `%TEMP%`); con un plugin localizado solo se traducen los IDs que el plugin referencia realmente (la tabla de salida incluye todas las entradas EN).
 
 ### Flujo tipico
 
@@ -226,7 +231,7 @@ $t = "$env:LOCALAPPDATA\Temp\opencode"
 
 & $x extract "E:\mo2\mods\MiMod\MiMod.esp" -o "$t\lines.tsv"
 
-# fase 1: glosario + filtro d1 (rapido); deja en todo lo que necesita LLM
+# fase 1: glosario + base validada + filtro español (rapido); deja en todo lo que necesita LLM
 & $x translate --lines "$t\lines.tsv" --glossary "$t\glossary.tsv" --no-llm
 & $x stats "$t\lines.tsv"
 
@@ -235,6 +240,9 @@ $t = "$env:LOCALAPPDATA\Temp\opencode"
 
 & $x patch --original "E:\mo2\mods\MiMod\MiMod.esp" --lines "$t\lines_es.tsv" --output "$t\MiMod_es.esp" --fix-punct
 & $x verify --original "E:\mo2\mods\MiMod\MiMod.esp" --translated "$t\MiMod_es.esp" --show 10
+
+# feedback loop: lo resuelto alimenta la base para futuros mods
+& $x promote --lines "$t\lines_es.tsv" --base "$t\validated.tsv"
 ```
 
 El ESP parcheado se deja como mod nuevo en `E:\mo2\mods\` (o como override en un mod propio); nunca tocar `E:\game\data`.
@@ -276,7 +284,7 @@ Limitaciones conocidas:
 
 ```powershell
 blood check
-blood test            # 106 tests nativos (lines, esp, chunk, glossary, bridge, bsa, lz4, strings, decide, protect, strans, http, engines, chat, asr, tts, dub)
+blood test            # 111 tests nativos (lines, esp, chunk, glossary, bridge, bsa, lz4, strings, decide, protect, strans, http, engines, chat, asr, tts, dub)
 ```
 
 Los tests usan bytes sinteticos (BSA v105 normal y comprimido LZ4, tablas .strings/.dlstrings, FUZ/XWM, `engines.json`, MemFs para el scan de audio) y no requieren puentes ni plugins reales. Las pruebas manuales de integracion se hicieron contra USSEP 4.4.0 (19.255 campos, TSV de 7 columnas intacto), `Skyrim.esm` y `Update.esm` (localizados: extraccion con `sid` + `strings-translate` end-to-end con 0 discrepancias de formato), `Skyrim - Interface.bsa`, `Skyrim - Meshes0.bsa` (NIF comprimido extraido OK), `_ResourcePack.bsa` + 74 BSAs de CC, un BSA de companion con sufijo y comprimido, el puente `:11435` (traduccion en vivo) y d1-2B `:8084`. El modulo de dubbing se verifico con herramientas reales sin usar la GPU: inventario sobre el pack ES de USSEP (5204 archivos, 98.2% mapeados con texto), FUZ reales decodificados con ffmpeg, pipeline `dub run` completo (inventario -> alineacion con ASR echo -> traduccion en vivo del puente -> voz con referencia y `atempo` -> empaquetado con `xWMAEncode.exe` + roundtrip de decodificacion) y resume sin repetir trabajo.
@@ -288,5 +296,5 @@ No hay binario versionado en el repo: se compila con `blood build` (arriba). Par
 ## Relacion con el pipeline Python (EET)
 
 - El glosario oficial es el mismo; ahora se puede generar directo del juego. El puente LLM es el mismo `basalt-ollama-bridge.py` (`:11435`) sobre Basalt (`:8081`).
-- Diferencias: aca no se usa EET ni XML intermedios; el parcheo es binario directo sobre el ESP, la verificacion compara subrecords por (firma, FormID, tipo, ocurrencia) y el modelo de decisiones filtra lineas antes de gastar tiempo de LLM.
+- Diferencias: aca no se usa EET ni XML intermedios; el parcheo es binario directo sobre el ESP, la verificacion compara subrecords por (firma, FormID, tipo, ocurrencia) y el modelo de decisiones filtra lineas antes de gastar tiempo de LLM. La base validada (`promote` + `validated.tsv`) replica el feedback loop de la BDD de EET: las lineas resueltas se acumulan y futuras corridas las reusan sin modelos.
 - Pendiente para futuras versiones: traduccion en paralelo (hoy secuencial), traduccion de scripts `.pex` (tablas de strings de Papyrus, reusando la lista de funciones protegidas), BSA de voz en el inventario de dubbing (v1 lee archivos sueltos bajo `sound\voice\`) y `.lip` (v1 empaqueta con `lipSize=0`).
