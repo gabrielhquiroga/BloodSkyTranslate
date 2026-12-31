@@ -695,6 +695,7 @@ pub fn align_summary(rows: Vec<AlignRow>) -> str {
     let ok: u64 = 0
     let mismatch: u64 = 0
     let empty: u64 = 0
+    let silent: u64 = 0
     let error: u64 = 0
     let skip: u64 = 0
     for r in rows {
@@ -704,13 +705,15 @@ pub fn align_summary(rows: Vec<AlignRow>) -> str {
             mismatch += 1
         } else if r.status == "empty" {
             empty += 1
+        } else if r.status == "silent" {
+            silent += 1
         } else if r.status == "error" {
             error += 1
         } else {
             skip += 1
         }
     }
-    "dub align: total=${rows.len()} ok=${ok} mismatch=${mismatch} empty=${empty} error=${error} skip=${skip}\n"
+    "dub align: total=${rows.len()} ok=${ok} mismatch=${mismatch} empty=${empty} silent=${silent} error=${error} skip=${skip}\n"
 }
 
 // ---------------------------------------------------------------------------
@@ -759,6 +762,65 @@ pub fn wav_duration_ms(data: [u8]) -> Option<u64> {
         return .None
     }
     .Some(data_size * 1000 / byte_rate)
+}
+
+/// Absolute peak of the 16-bit PCM samples of a RIFF/WAVE payload. None when
+/// the file is not a readable RIFF/WAVE with a 16-bit fmt and a data chunk.
+pub fn wav_peak_abs(data: [u8]) -> Option<u64> {
+    if data.len() < 12 {
+        return .None
+    }
+    if !fourcc_at(data, 0, 82, 73, 70, 70) || !fourcc_at(data, 8, 87, 65, 86, 69) {
+        return .None
+    }
+    let p: u64 = 12
+    let bits: u16 = 0
+    let got_fmt = false
+    while p + 8 <= data.len() {
+        let csize = u32_at(data, p + 4).to_u64()
+        let body = p + 8
+        if fourcc_at(data, p, 102, 109, 116, 32) {
+            if csize >= 16 && body + 16 <= data.len() {
+                bits = u16_at(data, body + 14)
+                got_fmt = true
+            }
+        } else if fourcc_at(data, p, 100, 97, 116, 97) {
+            if !got_fmt || bits != 16 {
+                return .None
+            }
+            let avail = if body + csize > data.len() { data.len() - body } else { csize }
+            let n = avail - (avail % 2)
+            let peak: u64 = 0
+            let k: u64 = 0
+            while k < n {
+                let raw = u16_at(data, body + k).to_u64()
+                let absv = if raw >= 32768 { 65536 - raw } else { raw }
+                if absv > peak {
+                    peak = absv
+                }
+                k += 2
+            }
+            return .Some(peak)
+        }
+        if body + csize > data.len() {
+            break
+        }
+        p = body + csize + (csize % 2)
+    }
+    .None
+}
+
+/// Peak at or below which a decoded line counts as silent (~ -60 dBFS).
+const WAV_SILENT_PEAK: u64 = 33
+
+/// True for a readable 16-bit PCM wav whose samples never rise above -60 dBFS.
+/// Mods keep some dialogue lines as silence with linked text (Alternate Start
+/// has ~70); the dubbing stages keep them silent instead of voicing them.
+pub fn wav_is_silent(data: [u8]) -> bool {
+    match wav_peak_abs(data) {
+        .Some(p) => p <= WAV_SILENT_PEAK,
+        .None => false,
+    }
 }
 
 /// Duration-control plan: Some(percent) when the synthesized line deviates from
@@ -894,6 +956,7 @@ pub fn voice_to_tsv(rows: Vec<DubVoiceRow>) -> str {
 pub fn voice_summary(rows: Vec<DubVoiceRow>) -> str {
     let ok: u64 = 0
     let cached: u64 = 0
+    let silent: u64 = 0
     let no_text: u64 = 0
     let no_source: u64 = 0
     let synth_error: u64 = 0
@@ -903,6 +966,8 @@ pub fn voice_summary(rows: Vec<DubVoiceRow>) -> str {
             ok += 1
         } else if r.status == "cached" {
             cached += 1
+        } else if r.status == "silent" {
+            silent += 1
         } else if r.status == "no-text" {
             no_text += 1
         } else if r.status == "no-source" {
@@ -913,7 +978,7 @@ pub fn voice_summary(rows: Vec<DubVoiceRow>) -> str {
             atempo_error += 1
         }
     }
-    "dub voice: total=${rows.len()} ok=${ok} cached=${cached} no-text=${no_text} no-source=${no_source} synth-error=${synth_error} final-error=${atempo_error}\n"
+    "dub voice: total=${rows.len()} ok=${ok} cached=${cached} silent=${silent} no-text=${no_text} no-source=${no_source} synth-error=${synth_error} final-error=${atempo_error}\n"
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,14 +1318,60 @@ test "align_to_tsv keeps the column count and align_summary counts" {
     let rows: Vec<AlignRow> = []
     rows.push(AlignRow { plugin: "p", voice_type: "v", fid: "f", resp: "1", expected: "a\tb", heard: "c", status: "ok" })
     rows.push(AlignRow { plugin: "p", voice_type: "v", fid: "f", resp: "2", expected: "d", heard: "", status: "empty" })
+    rows.push(AlignRow { plugin: "p", voice_type: "v", fid: "f", resp: "3", expected: "e", heard: "", status: "silent" })
     let t = align_to_tsv(rows)
     assert t.starts_with("plugin\tvoice_type\tfid\tresp\texpected\theard\tstatus\n")
     let line = t.split("\n")[1]
     assert line.split("\t").len() == 7
     let s = align_summary(rows)
-    assert s.contains("total=2")
+    assert s.contains("total=3")
     assert s.contains("ok=1")
     assert s.contains("empty=1")
+    assert s.contains("silent=1")
+}
+
+test "wav_is_silent reads 16-bit PCM peaks" {
+    let silent = std.bytes.Bytes.new()
+    silent.push_str("RIFF")
+    silent.push_u32_le(36 + 8)
+    silent.push_str("WAVE")
+    silent.push_str("fmt ")
+    silent.push_u32_le(16)
+    silent.push_u16_le(1)
+    silent.push_u16_le(1)
+    silent.push_u32_le(44100)
+    silent.push_u32_le(88200)
+    silent.push_u16_le(2)
+    silent.push_u16_le(16)
+    silent.push_str("data")
+    silent.push_u32_le(8)
+    silent.push_u16_le(0)
+    silent.push_u16_le(20)
+    silent.push_u16_le(5)
+    silent.push_u16_le(30)
+    assert wav_is_silent(std.bytes.Bytes.into_vec(silent))
+    let loud = std.bytes.Bytes.new()
+    loud.push_str("RIFF")
+    loud.push_u32_le(36 + 4)
+    loud.push_str("WAVE")
+    loud.push_str("fmt ")
+    loud.push_u32_le(16)
+    loud.push_u16_le(1)
+    loud.push_u16_le(1)
+    loud.push_u32_le(44100)
+    loud.push_u32_le(88200)
+    loud.push_u16_le(2)
+    loud.push_u16_le(16)
+    loud.push_str("data")
+    loud.push_u32_le(4)
+    loud.push_u16_le(1000)
+    loud.push_u16_le(0)
+    assert !wav_is_silent(std.bytes.Bytes.into_vec(loud))
+    assert !wav_is_silent(std.bytes.of_str("not a wav at all"))
+    match wav_peak_abs(std.bytes.of_str("not a wav at all")) {
+        .None => {}
+        .Some(_) => assert false,
+    }
 }
 
 test "wav_duration_ms reads fmt byte rate and data size" {
@@ -1352,14 +1463,16 @@ test "voice_to_tsv keeps the column count and voice_summary counts" {
     let rows: Vec<DubVoiceRow> = []
     rows.push(DubVoiceRow { plugin: "p", voice_type: "v", fid: "f", resp: "1", status: "ok", orig_ms: 1000, synth_ms: 900, atempo: "" })
     rows.push(DubVoiceRow { plugin: "p", voice_type: "v", fid: "g", resp: "2", status: "no-text", orig_ms: 0, synth_ms: 0, atempo: "" })
+    rows.push(DubVoiceRow { plugin: "p", voice_type: "v", fid: "h", resp: "3", status: "silent", orig_ms: 10580, synth_ms: 0, atempo: "" })
     let t = voice_to_tsv(rows)
     assert t.starts_with("plugin\tvoice_type\tfid\tresp\tstatus\torig_ms\tsynth_ms\tatempo\n")
     let line = t.split("\n")[1]
     assert line.split("\t").len() == 8
     let s = voice_summary(rows)
-    assert s.contains("total=2")
+    assert s.contains("total=3")
     assert s.contains("ok=1")
     assert s.contains("no-text=1")
+    assert s.contains("silent=1")
 }
 
 test "build_fuz roundtrips through parse_fuz with lip size zero" {

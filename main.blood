@@ -915,6 +915,21 @@ fn cmd_dub_align(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             rows.push(AlignRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, expected: l.expected, heard: "", status: "error" })
             continue
         }
+        // silent source audio stays silent (Alternate Start keeps ~70 muted lines with text)
+        let wav_read: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(wav_path)?) } catch { std.sys.IoError { .. } => .None }
+        let silent_src = false
+        match wav_read {
+            .Some(wb) => {
+                if wav_is_silent(wb) {
+                    silent_src = true
+                }
+            }
+            .None => {}
+        }
+        if silent_src {
+            rows.push(AlignRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, expected: l.expected, heard: "", status: "silent" })
+            continue
+        }
         let heard = match asr_transcribe(engine, wav_path, lang, 300) {
             .Some(t) => t,
             .None => {
@@ -1070,14 +1085,6 @@ fn cmd_dub_voice(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             .None => continue,
         }
         processed += 1
-        let key = "${std.text.ascii_lower_str(l.fid)}:${l.resp}"
-        let es_line = match es_map.lookup(key) {
-            .Some(t) => t,
-            .None => {
-                rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "no-text", orig_ms: 0, synth_ms: 0, atempo: "" })
-                continue
-            }
-        }
         let audio_base = path_basename(l.audio)
         let stem = audio_base[0..audio_base.len() - 4].clone()
         let final_dir = std.path.join(std.path.join(out_dir, l.plugin), l.voice_type)
@@ -1117,12 +1124,45 @@ fn cmd_dub_voice(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             }
         }
         let src_read: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(src_wav)?) } catch { std.sys.IoError { .. } => .None }
-        let orig_ms: u64 = match src_read {
-            .Some(b) => match wav_duration_ms(b) {
-                .Some(ms) => ms,
-                .None => 0,
-            },
-            .None => 0,
+        let orig_ms: u64 = 0
+        let silent_src = false
+        match src_read {
+            .Some(b) => {
+                match wav_duration_ms(b) {
+                    .Some(ms) => { orig_ms = ms },
+                    .None => {}
+                }
+                if wav_is_silent(b) {
+                    silent_src = true
+                }
+            }
+            .None => {}
+        }
+        // silent source lines stay silent: keep the same audio, no TTS
+        if silent_src {
+            let mkdir_ok: bool = try {
+                std.sys.Fs.make_dir_all(final_dir)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !mkdir_ok {
+                rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "final-error", orig_ms: orig_ms, synth_ms: 0, atempo: "" })
+                continue
+            }
+            let cp: Option<u64> = try { .Some(std.sys.Fs.copy_file(src_wav, final_wav)?) } catch { std.sys.IoError { .. } => .None }
+            if cp.is_some() {
+                rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "silent", orig_ms: orig_ms, synth_ms: 0, atempo: "" })
+            } else {
+                rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "final-error", orig_ms: orig_ms, synth_ms: 0, atempo: "" })
+            }
+            continue
+        }
+        let key = "${std.text.ascii_lower_str(l.fid)}:${l.resp}"
+        let es_line = match es_map.lookup(key) {
+            .Some(t) => t,
+            .None => {
+                rows.push(DubVoiceRow { plugin: l.plugin, voice_type: l.voice_type, fid: l.fid, resp: l.resp, status: "no-text", orig_ms: orig_ms, synth_ms: 0, atempo: "" })
+                continue
+            }
         }
         // ES reference clip for this voice type (decoded once, cached)
         let ref: str = match refs.lookup(l.voice_type) {
