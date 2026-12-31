@@ -668,6 +668,37 @@ pub fn align_status(expected: str, heard: str) -> str {
     "mismatch"
 }
 
+/// One aligned.tsv row used by the translate step: spoken text heard by the ASR
+/// and its align status (mismatch, ok, ...).
+pub struct AlignedText {
+    heard: str,
+    status: str,
+}
+
+/// Parse aligned.tsv into `fid:resp` -> AlignedText (skips the header row).
+pub fn parse_aligned_tsv(text: str) -> Map<str, AlignedText> {
+    let m = Map.new<str, AlignedText>()
+    let rows = text.lines()
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows[i]
+        i += 1
+        if i == 1 && row.starts_with("plugin\t") {
+            continue
+        }
+        if row.trim().is_empty() {
+            continue
+        }
+        let f = row.split("\t")
+        if f.len() < 7 {
+            continue
+        }
+        let key = "${std.text.ascii_lower_str(unesc_field(f[2]))}:${unesc_field(f[3])}"
+        m.insert(key, AlignedText { heard: unesc_field(f[5]), status: unesc_field(f[6]) })
+    }
+    m
+}
+
 /// Serialize aligned rows to TSV (header + escaped fields).
 pub fn align_to_tsv(rows: Vec<AlignRow>) -> str {
     let out = "plugin\tvoice_type\tfid\tresp\texpected\theard\tstatus\n"
@@ -1328,6 +1359,25 @@ test "align_to_tsv keeps the column count and align_summary counts" {
     assert s.contains("ok=1")
     assert s.contains("empty=1")
     assert s.contains("silent=1")
+}
+
+test "parse_aligned_tsv keys fid:resp with heard and status" {
+    let t = "plugin\tvoice_type\tfid\tresp\texpected\theard\tstatus\nalternate start.esp\tmaleguard\t00177AF1\t2\tHola\tHola\tok\nx\tfemalecommoner\t000370F7\t1\t\tHalt!\tmismatch\n"
+    let m = parse_aligned_tsv(t)
+    match m.lookup("00177af1:2") {
+        .Some(a) => {
+            assert a.heard == "Hola"
+            assert a.status == "ok"
+        }
+        .None => assert false,
+    }
+    match m.lookup("000370f7:1") {
+        .Some(a) => {
+            assert a.heard == "Halt!"
+            assert a.status == "mismatch"
+        }
+        .None => assert false,
+    }
 }
 
 test "wav_is_silent reads 16-bit PCM peaks" {

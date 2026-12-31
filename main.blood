@@ -1480,7 +1480,7 @@ fn cmd_dub_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
         match resolve_engine(engines_from_args(args), "asr", arg_val(args, "--asr"), legacy) {
             .None => out("dub run: no ASR engine; skipping align\n"),
             .Some(_) => {
-                let align_args: Vec<str> = ["dub", "align", inv_path.clone(), "--mod-dir", mod_dir.clone(), "--out", aligned_path, "--lang", lang.clone(), "--ffmpeg", ffmpeg.clone()]
+                let align_args: Vec<str> = ["dub", "align", inv_path.clone(), "--mod-dir", mod_dir.clone(), "--out", aligned_path.clone(), "--lang", lang.clone(), "--ffmpeg", ffmpeg.clone()]
                 match arg_val(args, "--asr") {
                     .Some(v) => {
                         align_args.push("--asr")
@@ -1527,6 +1527,11 @@ fn cmd_dub_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
         .Some(t) => parse_es_texts(t),
         .None => Map.new<str, str>(),
     }
+    let al_read: Option<str> = try { .Some(std.sys.Fs.read_text(aligned_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    let aligned_map = match al_read {
+        .Some(t) => parse_aligned_tsv(t),
+        .None => Map.new<str, AlignedText>(),
+    }
     let translated: u64 = 0
     let cached_es: u64 = 0
     let t_errors: u64 = 0
@@ -1539,22 +1544,33 @@ fn cmd_dub_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
         if cand >= limit {
             break
         }
-        if r.text.is_empty() {
-            continue
-        }
         if r.es == "yes" {
             continue
         }
-        cand += 1
         let key = "${std.text.ascii_lower_str(r.fid)}:${r.resp}"
+        // ASR transcript improves the translation when the INFO text is missing
+        // or the align marked a mismatch with what is actually spoken.
+        let src_text = r.text.clone()
+        match aligned_map.lookup(key) {
+            .Some(at) => {
+                if (r.text.trim().is_empty() || at.status == "mismatch") && !at.heard.trim().is_empty() {
+                    src_text = at.heard.clone()
+                }
+            }
+            .None => {}
+        }
+        if src_text.trim().is_empty() {
+            continue
+        }
+        cand += 1
         match es_map.lookup(key) {
             .Some(t) => {
                 cached_es += 1
                 es_lines.push("${r.fid}\t${r.resp}\t${esc_field(t)}")
             }
             .None => {
-                let budget = translate_word_budget(r.text)
-                let prompt = dub_translate_prompt(r.text, budget)
+                let budget = translate_word_budget(src_text)
+                let prompt = dub_translate_prompt(src_text, budget)
                 match chat_adapter_call(chat_engine, prompt, 120) {
                     .Some(resp) => {
                         let clean = clean_translation(resp)
