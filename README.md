@@ -6,6 +6,7 @@ Escrita en **Blood** (`anomalyco/blood`, probada con v0.0.28). Reemplaza al cami
 
 ## Estado
 
+- `v0.8.0` — gate del audit: cada coincidencia se clasifica como `KEEP` o `noise`. Solo los contextos de comparacion (`CmpEq`/`CmpLt`/`CmpLte`/`CmpGt`/`CmpGte`) son candidatos; el resto es ruido por regla (`Return`, `GotoState`, `playAnimation`, argumentos). Los candidatos se le preguntan al motor de decisiones (`--decide`/`--d1`/`defaults.decide`; d1 usa su propia pregunta `risk: real|noise`): solo se descarta como `noise` con confianza >= `--d1-min-conf` (default `0.70`); si el motor no esta o no responde, **fallback = keep**. `--mark-keep` escribe `status=keep` (target vacio) en las lineas afectadas (`-o` opcional, si no in-place) para que `translate`/`patch` las dejen en ingles. Con `--all` sobre un extract recien hecho corre **antes de traducir**. En USSEP: 38 matches -> 31 ruido por regla, 7 `KEEP` (los `CmpEq` de `bardsongsscript`; d1 `real` 0.72-0.80) -> 4 lineas marcadas (`Flute` x2, `Drum`, `Lute`).
 - `v0.7.0` — auditoria de scripts `.pex`: `skytr audit --lines <l.tsv> [--mod-dir <dir> | --plugin <esp>] [--all]` parsea los scripts compilados del mod (sueltos y de sus BSA) y cruza los **literales de codigo** (tabla de strings, kind 2) contra el texto que la traduccion cambia (o contra todo el source con `--all`); reporta script, funcion, contexto (opcode: `CmpEq`, `Return`, `CallMethod:<name>`...) y la linea del ESP. Probado sobre USSEP: 1746 scripts, 3385 usos, 35 coincidencias en 0.4 s — separa el riesgo real (`bardsongsscript` compara `Instrument` contra `"Flute"/"Lute"/"Drum"` con `CmpEq`) del ruido (`Return` de nombres, `GotoState`/`playAnimation`). `RESULT: OK` (exit 0) / `RESULT: CHECK` (exit 1).
 - `v0.6.0` — base validada (feedback loop estilo EET, decisión del usuario 2026-12-30): `skytr promote --lines <l.tsv>` acumula las líneas resueltas (`status=llm` con target) en la base validada (TSV source→target, mismo formato que el glosario; dedupe por source en minúsculas, latest-wins, orden existente preservado). `translate`/`strings-translate` la consultan con `--base` (default `validated.tsv` del cwd): hit exacto → `status=base` sin llamada a modelo; base ausente o ilegible degrada a vacío. Además, el `engines.json` del cwd (gitignoreado) permite defaults personales: en la PC del usuario `defaults.decide: "d1"` deja el pre-filtro prendido por defecto sin cambiar el opt-in del producto.
 - `v0.5.1` — d1 opcional + tier determinista (decision del usuario, 2026-12-30): el motor de decisiones queda sin default interno (se activa con `--decide`/`--d1`/`defaults.decide`); lo que el juego ya mapea se resuelve sin modelos (glosario oficial + filtro de codigo + nuevo filtro español conservador `already_es`: >= 2 palabras funcion españolas y ninguna inglesa contraria). `translate` y `strings-translate` comparten el mismo `translate_lines`.
@@ -168,15 +169,17 @@ Detalles:
 
 ## Auditoria de scripts (`.pex`)
 
-`skytr audit --lines <l.tsv> [--mod-dir <dir> | --plugin <esp>] [--all]` responde a "¿algun script del mod depende de un texto que la traduccion cambia?":
+`skytr audit --lines <l.tsv> [--mod-dir <dir> | --plugin <esp>] [--all] [--mark-keep] [--decide NAME] [--d1 URL] [--d1-min-conf 0.70] [--no-d1]` responde a "¿algun script del mod depende de un texto que la traduccion cambia?" y puede correrse **antes de traducir** para marcar que lineas no tocar.
 
 - Parsea cada `.pex` del mod (sueltos bajo la carpeta + todas las entradas `.pex` de sus `*.bsa`) y se queda con los **literales de codigo** (`kind 2`), con funcion y contexto: el opcode que los consume (`CmpEq`, `CmpLt`, ...), `Return`, o una llamada (`CallMethod:<nombre>`, `CallParent:<nombre>`, `CallStatic:<clase>.<nombre>`).
-- Cruza contra las lineas cuyo `target` difiere del `source` (lo que `patch` escribiria); con `--all` contra todo `source` (auditoria antes de traducir). Match exacto tras trim + minusculas ASCII.
-- Salida: una linea por coincidencia (`script.pex funcion [contexto] "literal" <= SIG FID CHAMP occ "source" -> "target"`) + resumen (`scripts= literal_uses= lines= matches= bad=`) + `RESULT: OK` (exit 0) / `RESULT: CHECK` (exit 1).
+- Cruza contra las lineas cuyo `target` difiere del `source` (lo que `patch` escribiria); con `--all` contra todo `source` (auditoria previa: extract -> audit -> translate). Match exacto tras trim + minusculas ASCII.
+- **Clasificacion**: solo los contextos de comparacion (`CmpEq`/`CmpLt`/`CmpLte`/`CmpGt`/`CmpGte`) son candidatos (`KEEP`); el resto es `noise` por regla. Cada candidato se consulta al motor de decisiones (misma resolucion que `translate`: `--decide`/`--d1`/`defaults.decide`; en `systemone_decide` pregunta `risk: real|noise`, en chat usa un prompt JSON equivalente). Solo pasa a `noise` si el modelo dice `noise` con confianza >= `--d1-min-conf` (default `0.70`); sin motor o sin respuesta, **fallback = KEEP**. El reporte anota el porque: `(rule)` / `(d1 real 0.79)` / `(fallback)`.
+- `--mark-keep`: escribe `status=keep` con `target` vacio en las lineas afectadas (en el mismo archivo, o en `-o <out.tsv>`). `translate` saltea las lineas `keep` y `patch` las deja en ingles: el script sigue consistente.
+- Salida: una linea por coincidencia prefijada `KEEP`/`noise`, resumen (`scripts= literal_uses= lines= matches= bad=`), `classify: keep= noise_rule= noise_model= model=`, y `RESULT: OK` (exit 0) / `RESULT: CHECK` (exit 1).
 
-Como leer el contexto: `CmpEq` con un valor que viene de `GetName()`/`GetDisplayName()` es riesgo real (el script compara contra el texto traducido); `Return('Whiterun')`, `GotoState('Blade')` y `playAnimation('Take')` son ruido tipico (nombre de display/estado/animacion que coincide por casualidad). En USSEP (1746 scripts) el audit encuentra el caso de los bardos: `bardsongsscript.pex` compara `Instrument` con `"Flute"`, `"Lute"` y `"Drum"` (los `FULL` de los instrumentos MISC se traducen).
+Como leer el contexto: `CmpEq` es el unico candidato real (el script compara contra un texto que podria venir de `GetName()`/`GetDisplayName()`); `Return('Whiterun')`, `GotoState('Blade')` y `playAnimation('Take')` son ruido tipico (display/estado/animacion que coincide por casualidad). En USSEP (1746 scripts): 38 matches -> 31 ruido por regla, 7 `KEEP` (`bardsongsscript` `CmpEq` con `Flute`/`Lute`/`Drum`; d1 `real` 0.72-0.80) -> `--mark-keep` marca 4 lineas (`Flute` x2, `Drum`, `Lute`).
 
-Limites: es un cruce de literales, no analisis de flujo (un script que lee `GetName()` de un form y lo compara contra *otro* form traducido sin literal no aparece); no lee scripts de masters ajenos; los `.pex` no se traducen.
+Limites: es un cruce de literales, no analisis de flujo (un script que lee `GetName()` de un form y lo compara contra *otro* form traducido sin literal no aparece); no lee scripts de masters ajenos; los `.pex` no se traducen; el descarte por `noise` del modelo solo ocurre con confianza alta (el error caro es descartar una dependencia real). Si en vez de dejar el texto en ingles se quiere traducir el script junto con el string (`pex-patch`), queda como fase 2.
 
 ## Uso
 
@@ -212,7 +215,8 @@ skytr translate --lines <lines.tsv> [-o out.tsv] [--glossary glossary.tsv] [--ba
                 [--model NAME] [--chat NAME] [--decide NAME] [--limit N] [--no-llm] [--max-chunk N]
                 [--d1 URL] [--d1-min-conf 0.55] [--no-d1]
 skytr promote --lines <lines.tsv> [--base validated.tsv]   # acumula las lineas resueltas en la base validada (feedback loop)
-skytr audit --lines <l.tsv> [--mod-dir <dir> | --plugin <esp>] [--all]   # literales .pex vs texto traducido (riesgo de quest)
+skytr audit --lines <l.tsv> [--mod-dir <dir> | --plugin <esp>] [--all] [--mark-keep]
+                [--decide NAME] [--d1 URL] [--d1-min-conf 0.70] [--no-d1]   # gate .pex: KEEP/noise + marca keep
 skytr patch --original <orig.esp> --lines <l.tsv> --output <out.esp> [--fix-punct]
 skytr verify --original <a.esp> --translated <b.esp> [--show N]
 skytr bridge-test ["texto"] [--bridge URL] [--model M]   # diagnostico del puente LLM
@@ -300,7 +304,7 @@ Limitaciones conocidas:
 
 ```powershell
 blood check
-blood test            # 117 tests nativos (lines, esp, chunk, glossary, pex, audit, bridge, bsa, lz4, strings, decide, protect, strans, http, engines, chat, asr, tts, dub)
+blood test            # 123 tests nativos (lines, esp, chunk, glossary, pex, audit, bridge, bsa, lz4, strings, decide, protect, strans, http, engines, chat, asr, tts, dub)
 ```
 
 Los tests usan bytes sinteticos (BSA v105 normal y comprimido LZ4, tablas .strings/.dlstrings, FUZ/XWM, `engines.json`, MemFs para el scan de audio) y no requieren puentes ni plugins reales. Las pruebas manuales de integracion se hicieron contra USSEP 4.4.0 (19.255 campos, TSV de 7 columnas intacto), `Skyrim.esm` y `Update.esm` (localizados: extraccion con `sid` + `strings-translate` end-to-end con 0 discrepancias de formato), `Skyrim - Interface.bsa`, `Skyrim - Meshes0.bsa` (NIF comprimido extraido OK), `_ResourcePack.bsa` + 74 BSAs de CC, un BSA de companion con sufijo y comprimido, el puente `:11435` (traduccion en vivo) y d1-2B `:8084`. El modulo de dubbing se verifico con herramientas reales sin usar la GPU: inventario sobre el pack ES de USSEP (5204 archivos, 98.2% mapeados con texto), FUZ reales decodificados con ffmpeg, pipeline `dub run` completo (inventario -> alineacion con ASR echo -> traduccion en vivo del puente -> voz con referencia y `atempo` -> empaquetado con `xWMAEncode.exe` + roundtrip de decodificacion) y resume sin repetir trabajo.
