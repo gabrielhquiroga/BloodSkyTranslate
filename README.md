@@ -184,7 +184,7 @@ Ejemplo minimo (ver `engines.example.json` con 15 perfiles):
 | `engines.example.json` | Perfiles de ejemplo de todas las capabilities. |
 | `odd/tasks/` | Especificaciones y bitacora ODD del modulo de dubbing y la auditoria `.pex` (decisiones, pruebas y evidencias). |
 | `CHANGELOG.md` | Historial de versiones. |
-| `skills/skytr/` | Skill para agentes: como usar `skytr` (flujo de texto, auditoria `.pex`, dubbing, motores y verificacion). |
+| `skills/` | Skills para agentes: `skytr` (usar el traductor) y `nexus-publish` (publicar traducciones en Nexus Mods). Copias activas en `.opencode/skills/`. |
 | `tools/build_tinyasr.ps1` | Compila `tinyasr.lib` (Rust, main Apache-2.0) y la copia a `vendor/lib`. |
 | `docs/licenses/` | Textos de licencia de terceros embebidos/enlazados. |
 
