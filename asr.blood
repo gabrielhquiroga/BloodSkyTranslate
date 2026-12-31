@@ -91,6 +91,14 @@ pub fn elevenlabs_asr_fields(model: str) -> Vec<(str, str)> {
 /// One-shot warning for ASR engine configuration problems (missing command or
 /// unusable API key). None when the engine is usable as configured.
 pub fn asr_engine_warning(p: EngineProfile) -> Option<str> needs { std.sys.Env } {
+    if p.adapter == "tinyasr" {
+        match p.model {
+            .Some(_) => return .None,
+            .None => {}
+        }
+        let w = "warning: engine '${p.name}' (tinyasr) has no model path in its profile; ASR will fail"
+        return .Some(w)
+    }
     if p.adapter == "whisper_local" || p.adapter == "tinyasr_local" {
         match p.command {
             .None => {}
@@ -184,7 +192,10 @@ fn whisper_local_run(p: EngineProfile, audio_path: str, lang: str, timeout_s: u6
 /// Transcribe one audio file with the ASR engine described by the profile.
 /// None when the engine cannot be used (missing url/command/key, wrong adapter)
 /// or the transport/transcription fails.
-pub fn asr_transcribe(p: EngineProfile, audio_path: str, lang: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn asr_transcribe(p: EngineProfile, audio_path: str, lang: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, blood_sky_translate.tinyasr, std.mem.Arena } {
+    if p.adapter == "tinyasr" {
+        return tinyasr_native_transcribe(p, audio_path, lang)
+    }
     if p.adapter == "whisper_local" || p.adapter == "tinyasr_local" {
         return whisper_local_run(p, audio_path, lang, timeout_s)
     }
@@ -305,6 +316,10 @@ test "asr_engine_warning fires for missing command or unusable key" {
         assert asr_engine_warning(ta_nocmd).is_some()
         let ta_cmd = EngineProfile { name: "ta", adapter: "tinyasr_local", url: .None, model: .None, api_key_env: .None, voice: .None, command: .Some("tinyasr-cli.exe"), args: [] }
         assert asr_engine_warning(ta_cmd).is_none()
+        let tin_nomodel = EngineProfile { name: "tin", adapter: "tinyasr", url: .None, model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert asr_engine_warning(tin_nomodel).is_some()
+        let tin_model = EngineProfile { name: "tin", adapter: "tinyasr", url: .None, model: .Some("m.tzf"), api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert asr_engine_warning(tin_model).is_none()
         let oai = EngineProfile { name: "oai", adapter: "openai_asr", url: .Some("https://api.openai.com/v1"), model: .None, api_key_env: .Some("SKYTR_TEST_UNSET_VAR"), voice: .None, command: .None, args: [] }
         let w = asr_engine_warning(oai)
         assert w.is_some()
@@ -316,7 +331,7 @@ test "asr_engine_warning fires for missing command or unusable key" {
 }
 
 test "asr_transcribe refuses unknown adapters without network" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, blood_sky_translate.tinyasr, std.mem.Arena } {
         let p = EngineProfile { name: "x", adapter: "nope", url: .Some("http://127.0.0.1:1"), model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
         assert asr_transcribe(p, "audio.wav", "es", 1).is_none()
     }

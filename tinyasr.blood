@@ -1,0 +1,393 @@
+// TinyASR native engine: static link of the Rust crate (C API) through FFI.
+// No external process: the model is loaded from disk, WAV PCM16 audio is
+// resampled to 16 kHz mono in Blood and transcribed in-process; language "auto"
+// uses tinylid restricted to the model's languages.
+// License: tinyasr is Apache-2.0 (built from github.com/dkaraush/tinyasr main).
+namespace blood_sky_translate
+
+@repr(transparent) @derive(Copy)
+struct TinyModels {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+struct TinyFile {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+struct TinyLid {
+    priv raw: u64
+}
+
+@derive(std.Json)
+struct TinyWord {
+    text: str
+    start: f64
+    end: f64
+}
+
+extern service tinyasr {
+    fn tinyasr_version() -> u32 = "tinyasr_version"
+    fn tinyasr_load_file(asr_path: std.ffi.CStr, vad_path: std.ffi.CStr, mut err: [u8]) -> Option<TinyModels> = "tinyasr_load_file"
+    fn tinyasr_set_para_file(m: TinyModels, para_path: std.ffi.CStr, mut err: [u8]) -> i32 = "tinyasr_set_para_file"
+    fn tinyasr_set_threads(m: TinyModels, threads: u32) = "tinyasr_set_threads"
+    fn tinyasr_lang_count(m: TinyModels) -> u32 = "tinyasr_lang_count"
+    fn tinyasr_lang(m: TinyModels, i: u32) -> std.ffi.CStr = "tinyasr_lang"
+    fn tinyasr_file_new(m: TinyModels, lang: std.ffi.CStr, beam: u32, mut err: [u8]) -> Option<TinyFile> = "tinyasr_file_new"
+    fn tinyasr_file_push(f: TinyFile, pcm: [f32]) = "tinyasr_file_push"
+    fn tinyasr_file_finish(f: TinyFile) = "tinyasr_file_finish"
+    fn tinyasr_file_next(f: TinyFile) -> Option<std.ffi.CStr> = "tinyasr_file_next"
+    fn tinyasr_file_free(f: TinyFile) = "tinyasr_file_free"
+    fn tinyasr_free(m: TinyModels) = "tinyasr_free"
+    fn tinylid_load(model: [u8]) -> Option<TinyLid> = "tinylid_load"
+    fn tinylid_free(m: TinyLid) = "tinylid_free"
+    fn tinylid_detect(m: TinyLid, audio: [f32], candidates: std.ffi.CStr, mut lang_out: [u8], mut p_out: f32) -> i32 = "tinylid_detect"
+}
+
+fn tinyasr_u16_at(d: [u8], off: u64) -> u16 {
+    let lo = d[off].to_u64()
+    let hi = d[off + 1].to_u64()
+    (lo | (hi << 8)).to_u16()
+}
+
+fn tinyasr_u32_at(d: [u8], off: u64) -> u32 {
+    let v: u64 = 0
+    v = d[off].to_u64()
+    v = v | (d[off + 1].to_u64() << 8)
+    v = v | (d[off + 2].to_u64() << 16)
+    v = v | (d[off + 3].to_u64() << 24)
+    v.to_u32()
+}
+
+fn tinyasr_fourcc(d: [u8], off: u64, a: u32, b: u32, c: u32, e: u32) -> bool {
+    off + 4 <= d.len() && d[off].to_u32() == a && d[off + 1].to_u32() == b && d[off + 2].to_u32() == c && d[off + 3].to_u32() == e
+}
+
+/// Sample of frame `frame` averaged over all channels, as f32 in [-1, 1).
+fn tinyasr_sample(data: [u8], data_off: u64, channels: u64, frame: u64) -> f32 {
+    let acc: i64 = 0
+    let ch: u64 = 0
+    while ch < channels {
+        let raw = tinyasr_u16_at(data, data_off + (frame * channels + ch) * 2).to_u64()
+        if raw >= 32768 {
+            acc += raw.to_i64() - 65536
+        } else {
+            acc += raw.to_i64()
+        }
+        ch += 1
+    }
+    let avg = std.i64.to_f32(acc) / std.u64.to_f32(channels)
+    avg / 32768.0
+}
+
+/// Convert a RIFF/WAVE PCM16 payload (mono or stereo, any sample rate) to the
+/// 16 kHz mono f32 stream tinyasr expects (linear interpolation). None when the
+/// file is not a readable 16-bit PCM WAV or has no frames.
+pub fn wav_to_pcm16k(data: [u8]) -> Option<Vec<f32>> {
+    if data.len() < 12 || !tinyasr_fourcc(data, 0, 82, 73, 70, 70) || !tinyasr_fourcc(data, 8, 87, 65, 86, 69) {
+        return .None
+    }
+    let p: u64 = 12
+    let channels: u64 = 1
+    let rate: u64 = 0
+    let bits: u64 = 0
+    let data_off: u64 = 0
+    let data_len: u64 = 0
+    let got_fmt = false
+    let got_data = false
+    while p + 8 <= data.len() && !got_data {
+        let csize = tinyasr_u32_at(data, p + 4).to_u64()
+        let body = p + 8
+        if tinyasr_fourcc(data, p, 102, 109, 116, 32) {
+            if csize >= 16 && body + 16 <= data.len() {
+                channels = tinyasr_u16_at(data, body + 2).to_u64()
+                rate = tinyasr_u32_at(data, body + 4).to_u64()
+                bits = tinyasr_u16_at(data, body + 14).to_u64()
+                got_fmt = true
+            }
+        } else if tinyasr_fourcc(data, p, 100, 97, 116, 97) {
+            data_off = body
+            data_len = if body + csize > data.len() { data.len() - body } else { csize }
+            got_data = true
+        }
+        if body + csize > data.len() {
+            break
+        }
+        p = body + csize + (csize % 2)
+    }
+    if !got_fmt || !got_data || bits != 16 || channels == 0 || rate == 0 {
+        return .None
+    }
+    let frames = data_len / (2 * channels)
+    if frames == 0 {
+        return .None
+    }
+    let pcm: Vec<f32> = Vec.with_capacity<f32>(frames * 16000 / rate)
+    if rate == 16000 {
+        let fi: u64 = 0
+        while fi < frames {
+            pcm.push(tinyasr_sample(data, data_off, channels, fi))
+            fi += 1
+        }
+        return .Some(pcm)
+    }
+    let out_n = frames * 16000 / rate
+    let oi: u64 = 0
+    while oi < out_n {
+        let pos_milli = oi * rate * 1000 / 16000
+        let fi = pos_milli / 1000
+        let frac = std.u64.to_f32(pos_milli % 1000) / 1000.0
+        let s0 = tinyasr_sample(data, data_off, channels, fi)
+        let s1 = if fi + 1 < frames { tinyasr_sample(data, data_off, channels, fi + 1) } else { s0 }
+        pcm.push(s0 + (s1 - s0) * frac)
+        oi += 1
+    }
+    .Some(pcm)
+}
+
+fn tinyasr_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    let parsed: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(s)?) } catch { std.Malformed { .. } => .None }
+    match parsed {
+        .Some(c) => c,
+        .None => std.ffi.cstr_static(""),
+    }
+}
+
+fn tinyasr_cstr_text(c: std.ffi.CStr) -> str {
+    let parsed: Option<str> = try { .Some(c.to_str()?) } catch { std.Malformed { .. } => .None }
+    match parsed {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+fn tinyasr_utf8_text(bytes: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Join one tinyasr JSON piece ([{"text","start","end"}, ...]) into a line.
+/// None when the JSON is malformed.
+pub fn tinyasr_piece_text(js: str) -> Option<str> {
+    let words = std.json.decode<Vec<TinyWord>>(js) catch { std.json.Bad { .. } => return .None }
+    let text = ""
+    for w in words {
+        let t = w.text.trim()
+        if t.is_empty() {
+            continue
+        }
+        if !text.is_empty() {
+            text.push(" ")
+        }
+        text.push(t)
+    }
+    .Some(text)
+}
+
+/// One native tinyasr call: load the model files from the directory holding
+/// `model_path` (silero_vad.onnx required; tinypar.tpar and tinylid.bin used
+/// when present), transcribe the 16 kHz PCM and return the joined text.
+fn tinyasr_native_run(model_path: str, pcm: Vec<f32>, lang: str, lid_bytes: Option<Vec<u8>>) -> Option<str> needs { blood_sky_translate.tinyasr, std.mem.Arena } {
+    let dir = try { std.path.parent(model_path)? } catch { std.NotFound { .. } => "." }
+    let vad_path = std.path.join(dir, "silero_vad.onnx")
+    let para_path = std.path.join(dir, "tinypar.tpar")
+    let asr_c = tinyasr_cstr(model_path)
+    let vad_c = tinyasr_cstr(vad_path)
+    let para_c = tinyasr_cstr(para_path)
+    let err: Vec<u8> = Vec.filled<u8>(512, 0)
+    let result: Option<str> = .None
+    match tinyasr.tinyasr_load_file(asr_c, vad_c, mut err) {
+        .Some(m) => {
+            let _para = tinyasr.tinyasr_set_para_file(m, para_c, mut err)
+            tinyasr.tinyasr_set_threads(m, 1)
+            let eff_lang = lang.clone()
+            if lang.is_empty() || lang == "auto" {
+                let lid_b = match lid_bytes {
+                    .Some(b) => b,
+                    .None => Vec.filled<u8>(0, 0),
+                }
+                if !lid_b.is_empty() {
+                    match tinyasr.tinylid_load(lid_b) {
+                        .Some(lm) => {
+                            let nc = tinyasr.tinyasr_lang_count(m)
+                            let cand = ""
+                            let ci: u32 = 0
+                            while ci < nc {
+                                let pc = tinyasr.tinyasr_lang(m, ci)
+                                let ps = tinyasr_cstr_text(pc)
+                                if !ps.is_empty() {
+                                    if !cand.is_empty() {
+                                        cand.push(",")
+                                    }
+                                    cand.push(ps)
+                                }
+                                ci += 1
+                            }
+                            let cand_c = tinyasr_cstr(cand)
+                            let lang_buf: Vec<u8> = Vec.filled<u8>(32, 0)
+                            let prob: f32 = 0.0
+                            let rc = tinyasr.tinylid_detect(lm, pcm, cand_c, mut lang_buf, mut prob)
+                            if rc > 0 {
+                                let cut: u64 = 0
+                                while cut < lang_buf.len() && lang_buf[cut].to_u64() != 0 {
+                                    cut += 1
+                                }
+                                match tinyasr_utf8_text(lang_buf.slice(0, cut)) {
+                                    .Some(eff) => {
+                                        if !eff.is_empty() {
+                                            eff_lang = eff.clone()
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            tinyasr.tinylid_free(lm)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            let lang_c = tinyasr_cstr(eff_lang)
+            match tinyasr.tinyasr_file_new(m, lang_c, 4, mut err) {
+                .Some(f) => {
+                    tinyasr.tinyasr_file_push(f, pcm)
+                    tinyasr.tinyasr_file_finish(f)
+                    let text = ""
+                    loop {
+                        match tinyasr.tinyasr_file_next(f) {
+                            .Some(c) => {
+                                let js = tinyasr_cstr_text(c)
+                                match tinyasr_piece_text(js) {
+                                    .Some(pt) => {
+                                        if !pt.is_empty() {
+                                            if !text.is_empty() {
+                                                text.push(" ")
+                                            }
+                                            text.push(pt)
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {
+                                break
+                            }
+                        }
+                    }
+                    tinyasr.tinyasr_file_free(f)
+                    let trimmed = text.trim()
+                    if !trimmed.is_empty() {
+                        result = .Some(trimmed.clone())
+                    }
+                }
+                .None => {}
+            }
+            tinyasr.tinyasr_free(m)
+        }
+        .None => {}
+    }
+    result
+}
+
+/// Transcribe a PCM16 WAV with the native tinyasr engine. The profile's
+/// `model` is the .tzf path; silero_vad.onnx is loaded from the same directory,
+/// and tinypar.tpar / tinylid.bin are used when present. lang "auto" detects
+/// the language with tinylid among the model's languages.
+pub fn tinyasr_native_transcribe(p: EngineProfile, audio_path: str, lang: str) -> Option<str> needs { std.sys.Fs, blood_sky_translate.tinyasr, std.mem.Arena } {
+    let model = match p.model {
+        .Some(m) => m.clone(),
+        .None => return .None,
+    }
+    let wav_bytes = try { std.sys.Fs.read(audio_path)? } catch { std.sys.IoError { .. } => return .None }
+    let pcm = match wav_to_pcm16k(wav_bytes) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let lid_bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(lid_path_for(model))?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    tinyasr_native_run(model, pcm, lang, lid_bytes)
+}
+
+fn lid_path_for(model_path: str) -> str {
+    let dir = try { std.path.parent(model_path)? } catch { std.NotFound { .. } => "." }
+    std.path.join(dir, "tinylid.bin")
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn build_wav16(rate: u32, channels: u16, samples: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(36 + samples.len().to_u32())
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(channels)
+    b.push_u32_le(rate)
+    b.push_u32_le(rate * 2 * channels.to_u32())
+    b.push_u16_le(2 * channels)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(samples.len().to_u32())
+    b.push_bytes(samples)
+    std.bytes.Bytes.into_vec(b)
+}
+
+test "wav_to_pcm16k converts 16k mono and resamples 32k" {
+    let s16k: Vec<u8> = Vec.new<u8>()
+    s16k.push(0)
+    s16k.push(0)
+    s16k.push(0)
+    s16k.push(64)
+    s16k.push(0)
+    s16k.push(128)
+    let w = build_wav16(16000, 1, s16k)
+    let pcm = wav_to_pcm16k(w)
+    assert pcm.is_some()
+    let p = pcm.unwrap_or(Vec.new<f32>())
+    assert p.len() == 3
+    assert p[0] == 0.0
+    assert p[1] == 0.5
+    assert p[2] == -1.0
+    let s32: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0
+    while i < 32 {
+        s32.push(0)
+        s32.push(64)
+        i += 1
+    }
+    let w32 = build_wav16(32000, 1, s32)
+    let pcm32 = wav_to_pcm16k(w32)
+    assert pcm32.is_some()
+    assert pcm32.unwrap_or(Vec.new<f32>()).len() == 16
+}
+
+test "wav_to_pcm16k averages stereo and rejects non-pcm16 data" {
+    let s: Vec<u8> = Vec.new<u8>()
+    s.push(0)
+    s.push(64)
+    s.push(0)
+    s.push(64)
+    let w = build_wav16(16000, 2, s)
+    let pcm = wav_to_pcm16k(w)
+    assert pcm.is_some()
+    let p = pcm.unwrap_or(Vec.new<f32>())
+    assert p.len() == 1
+    assert p[0] == 0.5
+    assert wav_to_pcm16k(std.bytes.of_str("not a wav")).is_none()
+    let empty = build_wav16(16000, 1, Vec.new<u8>())
+    assert wav_to_pcm16k(empty).is_none()
+}
+
+test "tinyasr_piece_text joins words and rejects bad json" {
+    let js = "[{\"text\":\"Hola\",\"start\":0.1,\"end\":0.3},{\"text\":\"mundo.\",\"start\":0.4,\"end\":0.9}]"
+    let t = tinyasr_piece_text(js)
+    assert t.is_some()
+    assert t.unwrap_or("") == "Hola mundo."
+    assert tinyasr_piece_text("nope").is_none()
+    assert tinyasr_piece_text("[]").unwrap_or("x") == ""
+}
