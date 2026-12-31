@@ -170,6 +170,101 @@ pub fn decide_classify(p: EngineProfile, text: str, timeout_s: u64) -> Option<De
     .None
 }
 
+// ---------------------------------------------------------------------------
+// Empirical tier (T13): deterministic Spanish detection, no model
+// ---------------------------------------------------------------------------
+
+/// Spanish function words (safe, unambiguous forms; accents optional).
+const ES_FUNCTION_WORDS: [str; 84] = [
+    "el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del", "al",
+    "que", "en", "con", "por", "para", "sin", "como", "cómo", "pero", "cuando",
+    "donde", "dónde", "todo", "toda", "todos", "todas", "esto", "esta", "está",
+    "estos", "estas", "eso", "ese", "esa", "esos", "esas", "aqui", "aquí",
+    "ahi", "ahí", "alli", "allí", "nos", "hoy", "bien", "mal", "muy", "mas",
+    "más", "menos", "gracias", "hola", "adios", "adiós", "sí", "hay", "tiene",
+    "tienen", "puede", "pueden", "debe", "deben", "mucho", "mucha", "antes",
+    "despues", "después", "entre", "sobre", "hasta", "desde", "porque",
+    "aunque", "nada", "algo", "quien", "quién", "cual", "tambien", "también",
+    "sola", "solo", "ya",
+]
+
+/// English function words used as counter-evidence (ambiguous words like
+/// "no"/"me"/"si" are deliberately absent: a miss only costs an LLM call).
+const EN_FUNCTION_WORDS: [str; 63] = [
+    "the", "is", "are", "was", "were", "be", "been", "and", "or", "but", "if",
+    "then", "than", "when", "where", "who", "what", "which", "not", "my",
+    "your", "his", "her", "its", "our", "their", "this", "these", "those",
+    "there", "here", "can", "will", "would", "should", "could", "have", "has",
+    "had", "do", "does", "did", "you", "we", "they", "he", "she", "it",
+    "him", "us", "them", "at", "by", "from", "with", "about", "into", "over",
+    "after", "before", "one", "two", "three",
+]
+
+const PUNCT_EDGES: [str; 17] = ["¿", "¡", "?", "!", ".", ",", ";", ":", "\"", "'", "(", ")", "[", "]", "\t", "\r", "\n"]
+
+/// Strip leading/trailing punctuation (incl. inverted signs and whitespace)
+/// from a token so word matching sees the bare word.
+fn strip_punct_edges(w: str) -> str {
+    let n = w.len()
+    let start: u64 = 0
+    let end: u64 = n
+    let changed = true
+    while changed && end - start >= 2 {
+        changed = false
+        for p in PUNCT_EDGES {
+            if end - start > p.len() {
+                if w.is_char_boundary(start) && w.is_char_boundary(start + p.len()) {
+                    let head = w[start..start + p.len()]
+                    if head == p {
+                        start += p.len()
+                        changed = true
+                    }
+                }
+                if w.is_char_boundary(end) && w.is_char_boundary(end - p.len()) {
+                    let tail = w[end - p.len()..end]
+                    if tail == p {
+                        end -= p.len()
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    w[start..end].clone()
+}
+
+/// Conservative deterministic Spanish detection (empirical tier, no model):
+/// true only with >= 2 Spanish function words and zero English counter words.
+/// False negatives go to the LLM (safe); false positives would leave English
+/// untranslated, so the rule is deliberately strict.
+pub fn looks_spanish(text: str) -> bool {
+    let toks = text.split(" ")
+    let es: u64 = 0
+    let en: u64 = 0
+    for t in toks {
+        let w = strip_punct_edges(std.text.ascii_lower_str(t))
+        if w.len() < 2 {
+            continue
+        }
+        let hit_es = false
+        for e in ES_FUNCTION_WORDS {
+            if w == e {
+                hit_es = true
+            }
+        }
+        if hit_es {
+            es += 1
+            continue
+        }
+        for e in EN_FUNCTION_WORDS {
+            if w == e {
+                en += 1
+            }
+        }
+    }
+    es >= 2 && en == 0
+}
+
 test "d1 request body is valid JSON with both questions" {
     let b = d1_request_body("Hello \"world\"\nline2")
     assert b.contains("Hello \\\"world\\\"\\nline2")
@@ -251,4 +346,16 @@ test "decide_classify refuses unknown adapters without network" {
         let p = EngineProfile { name: "x", adapter: "whisper_local", url: .Some("http://127.0.0.1:1"), model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
         assert decide_classify(p, "hola", 1).is_none()
     }
+}
+
+test "looks_spanish marks Spanish prose and never English" {
+    assert looks_spanish("Gracias por esperar, soldado.")
+    assert looks_spanish("The la casa is big") == false
+    assert looks_spanish("Hola, ¿cómo estás?")
+    assert looks_spanish("The dragon attacked the village.") == false
+    assert looks_spanish("I knew I heard something!") == false
+    assert looks_spanish("No") == false
+    assert looks_spanish("") == false
+    assert looks_spanish("¿Sabía que oía algo?")
+    assert looks_spanish("This is not Spanish: la la la with the") == false
 }

@@ -56,26 +56,15 @@ pub fn profile_serves(p: EngineProfile, cap: str) -> bool {
     }
 }
 
-/// v0.4.0 internal defaults (A2): chat = Ollama/Basalt bridge, decide = local d1.
+/// v0.4.0 internal defaults (A2): chat = Ollama/Basalt bridge. Decide has NO
+/// internal default since the 2026-12-30 user decision: the decision engine is
+/// opt-in (--decide / --d1 / defaults.decide).
 pub fn internal_chat_profile() -> EngineProfile {
     EngineProfile {
         name: "internal-chat",
         adapter: "ollama_chat",
         url: .Some("http://127.0.0.1:11435"),
         model: .Some("qwen4-basalt"),
-        api_key_env: .None,
-        voice: .None,
-        command: .None,
-        args: [],
-    }
-}
-
-pub fn internal_decide_profile() -> EngineProfile {
-    EngineProfile {
-        name: "internal-d1",
-        adapter: "systemone_decide",
-        url: .Some("http://127.0.0.1:8084"),
-        model: .None,
         api_key_env: .None,
         voice: .None,
         command: .None,
@@ -267,7 +256,7 @@ pub fn profile_voice(p: EngineProfile) -> Option<str> {
 /// 1. legacy direct override (--bridge/--model for chat, --d1 for decide);
 /// 2. CLI flag profile (--chat/--decide/--asr/--tts/--clone), if it serves the slot;
 /// 3. defaults.<cap>, if it serves the slot;
-/// 4. internal default (chat and decide only; A2). None when nothing applies.
+/// 4. internal default (chat only; decide is opt-in since 2026-12-30). None when nothing applies.
 pub fn resolve_engine(cfg: Option<EnginesConfig>, cap: str, cli_flag: Option<str>, legacy: LegacyOverrides) -> Option<EngineProfile> {
     if cap == "chat" {
         match legacy.bridge {
@@ -330,9 +319,6 @@ pub fn resolve_engine(cfg: Option<EnginesConfig>, cap: str, cli_flag: Option<str
     }
     if cap == "chat" {
         return .Some(internal_chat_profile())
-    }
-    if cap == "decide" {
-        return .Some(internal_decide_profile())
     }
     .None
 }
@@ -586,7 +572,11 @@ test "resolve: no config falls back to v0.4.0 internal defaults" {
         }
         .None => assert false,
     }
-    match resolve_engine(.None, "decide", .None, none) {
+    // decide is opt-in (user decision 2026-12-30): no config, no flag -> no engine
+    assert resolve_engine(.None, "decide", .None, none).is_none()
+    // ...but the legacy --d1 override still forces the systemone engine
+    let d1_legacy = LegacyOverrides { bridge: .None, model: .None, d1: .Some("http://127.0.0.1:8084") }
+    match resolve_engine(.None, "decide", .None, d1_legacy) {
         .Some(p) => {
             assert p.adapter == "systemone_decide"
             match p.url {

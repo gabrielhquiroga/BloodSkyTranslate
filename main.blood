@@ -700,7 +700,9 @@ fn resolve_chat_engine(args: Vec<str>) -> Option<EngineProfile> needs { std.sys.
 }
 
 /// Resolve the decision engine for the translate commands: legacy --d1 override,
-/// then --decide profile, then defaults, then the internal d1 default.
+/// then --decide profile, then defaults. Decide is opt-in (user decision
+/// 2026-12-30): None when nothing is configured and the pipeline simply runs
+/// without the model pre-filter.
 fn resolve_decide_engine(args: Vec<str>) -> Option<EngineProfile> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let legacy = LegacyOverrides { bridge: arg_val(args, "--bridge"), model: arg_val(args, "--model"), d1: arg_val(args, "--d1") }
     let cfg = engines_from_args(args)
@@ -712,10 +714,7 @@ fn resolve_decide_engine(args: Vec<str>) -> Option<EngineProfile> needs { std.sy
             }
             return .Some(engine)
         }
-        .None => {
-            err("no decision engine available\n")
-            return .None
-        }
+        .None => return .None
     }
 }
 
@@ -1938,10 +1937,7 @@ fn translate_with(args: Vec<str>, lpath: str) -> u8 needs { std.sys.Env, std.sys
     let limit: u64 = std.num.parse_u64(arg_val(args, "--limit") ?? "0") ?? 0
     let max_chunk: u64 = std.num.parse_u64(arg_val(args, "--max-chunk") ?? "1500") ?? 1500
     let no_llm = has_flag(args, "--no-llm")
-    let decide_engine = match resolve_decide_engine(args) {
-        .Some(e) => e,
-        .None => return 1,
-    }
+    let decide_engine = resolve_decide_engine(args)
     let d1_min_conf: f64 = std.num.parse_f64(arg_val(args, "--d1-min-conf") ?? "0.55") ?? 0.55
     let use_d1 = !has_flag(args, "--no-d1")
     let stats = translate_lines(mut lines, glossary, engine, limit, no_llm, max_chunk, decide_engine, d1_min_conf, use_d1, outp)
@@ -1976,10 +1972,7 @@ fn cmd_strings_translate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
     let limit: u64 = std.num.parse_u64(arg_val(args, "--limit") ?? "0") ?? 0
     let max_chunk: u64 = std.num.parse_u64(arg_val(args, "--max-chunk") ?? "1500") ?? 1500
     let no_llm = has_flag(args, "--no-llm")
-    let decide_engine = match resolve_decide_engine(args) {
-        .Some(e) => e,
-        .None => return 1,
-    }
+    let decide_engine = resolve_decide_engine(args)
     let d1_min_conf: f64 = std.num.parse_f64(arg_val(args, "--d1-min-conf") ?? "0.55") ?? 0.55
     let use_d1 = !has_flag(args, "--no-d1")
     let tsv = arg_val(args, "--tsv") ?? ""

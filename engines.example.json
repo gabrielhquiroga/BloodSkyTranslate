@@ -15,7 +15,6 @@
     { "name": "elevenlabs-clone", "adapter": "elevenlabs_clone", "url": "https://api.elevenlabs.io", "api_key_env": "ELEVENLABS_API_KEY" }
   ],
   "defaults": {
-    "chat": "ollama",
-    "decide": "d1"
+    "chat": "ollama"
   }
 }
