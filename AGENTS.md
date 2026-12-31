@@ -4,4 +4,4 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 ## Skills del proyecto
 
-- `skills/skytr/SKILL.md` — como usar u operar el traductor (`skytr`): flujo de texto, auditoria `.pex`, dubbing, motores, TinyASR y verificacion. Cargar antes de operar el traductor.
+- `skills/skytr/SKILL.md` y `.opencode/skills/skytr/SKILL.md` — como usar u operar el traductor (`skytr`): flujo de texto, auditoria `.pex`, dubbing, motores, TinyASR y verificacion. Cargar antes de operar el traductor.
