@@ -9,3 +9,4 @@ engines.json
 *.obj
 /blood_sky_translate
 vendor/
+dist/
