@@ -36,7 +36,7 @@ pub fn adapter_capability(adapter: str) -> Option<str> {
         .Some("chat")
     } else if adapter == "systemone_decide" {
         .Some("decide")
-    } else if adapter == "openai_asr" || adapter == "whisper_local" || adapter == "elevenlabs_asr" || adapter == "deepgram_asr" {
+    } else if adapter == "openai_asr" || adapter == "whisper_local" || adapter == "tinyasr_local" || adapter == "elevenlabs_asr" || adapter == "deepgram_asr" {
         .Some("asr")
     } else if adapter == "openai_tts" || adapter == "elevenlabs_tts" || adapter == "cartesia_tts" || adapter == "tts_process" {
         .Some("tts")
@@ -457,6 +457,7 @@ test "adapter_capability maps known adapters and rejects unknown" {
     assert adapter_capability("systemone_decide") == .Some("decide")
     assert adapter_capability("openai_asr") == .Some("asr")
     assert adapter_capability("whisper_local") == .Some("asr")
+    assert adapter_capability("tinyasr_local") == .Some("asr")
     assert adapter_capability("deepgram_asr") == .Some("asr")
     assert adapter_capability("openai_tts") == .Some("tts")
     assert adapter_capability("tts_process") == .Some("tts")

@@ -1,6 +1,8 @@
 // ASR engine adapters (S5): speech-to-text for `skytr asr` and the dubbing
 // align stage. Remote engines go through http.blood (multipart or raw binary);
-// whisper_local runs a user-configured process with a placeholder template.
+// whisper_local / tinyasr_local run a user-configured process: whisper_local
+// expands the args template, tinyasr_local builds the tinyasr-cli args itself
+// when the profile has no args.
 // API keys are read from the environment at call time (api_key_env NAME).
 namespace blood_sky_translate
 
@@ -33,6 +35,37 @@ pub fn template_arg(t: str, input: str, output: str, lang: str, model: str) -> s
     out
 }
 
+/// Final argv for a process ASR engine. whisper_local (and tinyasr_local with
+/// explicit args) expand the profile template; tinyasr_local with no args gets
+/// the tinyasr-cli flags: [--model MODEL] --lang LANG --in INPUT --out OUTPUT.
+pub fn process_asr_args(p: EngineProfile, input: str, output: str, lang: str) -> Vec<str> {
+    let argv: Vec<str> = []
+    if p.adapter == "tinyasr_local" && p.args.is_empty() {
+        match p.model {
+            .Some(m) => {
+                argv.push("--model")
+                argv.push(m.clone())
+            }
+            .None => {}
+        }
+        argv.push("--lang")
+        argv.push(lang.clone())
+        argv.push("--in")
+        argv.push(input.clone())
+        argv.push("--out")
+        argv.push(output.clone())
+        return argv
+    }
+    let model = match p.model {
+        .Some(m) => m.clone(),
+        .None => "",
+    }
+    for a in p.args {
+        argv.push(template_arg(a, input, output, lang, model))
+    }
+    argv
+}
+
 /// Multipart text fields for openai_asr (OpenAI and Groq-compatible shape).
 pub fn openai_asr_fields(model: str, lang: str) -> Vec<(str, str)> {
     let fields: Vec<(str, str)> = []
@@ -58,12 +91,12 @@ pub fn elevenlabs_asr_fields(model: str) -> Vec<(str, str)> {
 /// One-shot warning for ASR engine configuration problems (missing command or
 /// unusable API key). None when the engine is usable as configured.
 pub fn asr_engine_warning(p: EngineProfile) -> Option<str> needs { std.sys.Env } {
-    if p.adapter == "whisper_local" {
+    if p.adapter == "whisper_local" || p.adapter == "tinyasr_local" {
         match p.command {
             .None => {}
             .Some(_) => return .None,
         }
-        let w = "warning: engine '${p.name}' (whisper_local) has no command in its profile; ASR will fail"
+        let w = "warning: engine '${p.name}' (${p.adapter}) has no command in its profile; ASR will fail"
         return .Some(w)
     }
     let needs_key = p.adapter == "openai_asr" || p.adapter == "elevenlabs_asr" || p.adapter == "deepgram_asr"
@@ -85,31 +118,34 @@ pub fn asr_engine_warning(p: EngineProfile) -> Option<str> needs { std.sys.Env }
     return .Some(w)
 }
 
-/// Run a whisper_local (or any process) engine: expand the args template with
-/// {input}/{output}/{lang}/{model}; when the template mentions {output} the text
-/// is read from that file, otherwise stdout is used.
+/// Run a whisper_local / tinyasr_local (or any process) engine: expand the args
+/// template with {input}/{output}/{lang}/{model} (tinyasr_local without args gets
+/// its built-in flags); when the argv mentions {output} the text is read from
+/// that file, otherwise stdout is used.
 fn whisper_local_run(p: EngineProfile, audio_path: str, lang: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let cmd_path = match p.command {
         .Some(c) => c.clone(),
         .None => return .None,
     }
-    let model = match p.model {
-        .Some(m) => m.clone(),
-        .None => "",
-    }
     let temp = std.sys.Env.var("TEMP") ?? "."
     let out_path = "${temp}\\skytr_asr_out.txt"
-    let has_output = false
-    for a in p.args {
-        if a.contains("{output}") {
-            has_output = true
-            break
+    let argv = process_asr_args(p, audio_path, out_path, lang)
+    let has_output = if p.adapter == "tinyasr_local" && p.args.is_empty() {
+        true
+    } else {
+        let found = false
+        for a in p.args {
+            if a.contains("{output}") {
+                found = true
+                break
+            }
         }
+        found
     }
     let cmd = std.sys.command(cmd_path)
     cmd.timeout_ns = timeout_s * 1000000000
-    for a in p.args {
-        cmd.args.push(template_arg(a, audio_path, out_path, lang, model))
+    for a in argv {
+        cmd.args.push(a.clone())
     }
     let outp = try {
         std.sys.Process.run_status(cmd)?
@@ -149,7 +185,7 @@ fn whisper_local_run(p: EngineProfile, audio_path: str, lang: str, timeout_s: u6
 /// None when the engine cannot be used (missing url/command/key, wrong adapter)
 /// or the transport/transcription fails.
 pub fn asr_transcribe(p: EngineProfile, audio_path: str, lang: str, timeout_s: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if p.adapter == "whisper_local" {
+    if p.adapter == "whisper_local" || p.adapter == "tinyasr_local" {
         return whisper_local_run(p, audio_path, lang, timeout_s)
     }
     let base = match p.url {
@@ -229,6 +265,22 @@ test "template_arg expands whisper_local placeholders" {
     assert template_arg("plain", "x", "y", "z", "w") == "plain"
 }
 
+test "process_asr_args builds tinyasr_local defaults and expands templates" {
+    let ta = EngineProfile { name: "t", adapter: "tinyasr_local", url: .None, model: .Some("m.tzf"), api_key_env: .None, voice: .None, command: .Some("tinyasr-cli.exe"), args: [] }
+    let d = process_asr_args(ta, "in.wav", "out.txt", "es")
+    assert d.len() == 8
+    assert d[0] == "--model" && d[1] == "m.tzf"
+    assert d[2] == "--lang" && d[3] == "es"
+    assert d[4] == "--in" && d[5] == "in.wav"
+    assert d[6] == "--out" && d[7] == "out.txt"
+    let ta_nomodel = EngineProfile { name: "t", adapter: "tinyasr_local", url: .None, model: .None, api_key_env: .None, voice: .None, command: .Some("tinyasr-cli.exe"), args: [] }
+    let d2 = process_asr_args(ta_nomodel, "in.wav", "out.txt", "es")
+    assert d2.len() == 6 && d2[0] == "--lang"
+    let custom = EngineProfile { name: "t", adapter: "tinyasr_local", url: .None, model: .None, api_key_env: .None, voice: .None, command: .Some("tinyasr-cli.exe"), args: ["--lang", "{lang}", "--in", "{input}", "--out", "{output}"] }
+    let c = process_asr_args(custom, "a.wav", "b.txt", "fr")
+    assert c.len() == 6 && c[1] == "fr" && c[3] == "a.wav" && c[5] == "b.txt"
+}
+
 test "openai_asr_fields and elevenlabs_asr_fields carry model, language and format" {
     let f = openai_asr_fields("whisper-1", "es")
     assert f.len() == 3
@@ -249,6 +301,10 @@ test "asr_engine_warning fires for missing command or unusable key" {
         assert asr_engine_warning(wl_nocmd).is_some()
         let wl_cmd = EngineProfile { name: "w", adapter: "whisper_local", url: .None, model: .None, api_key_env: .None, voice: .None, command: .Some("python.exe"), args: ["{input}"] }
         assert asr_engine_warning(wl_cmd).is_none()
+        let ta_nocmd = EngineProfile { name: "ta", adapter: "tinyasr_local", url: .None, model: .None, api_key_env: .None, voice: .None, command: .None, args: [] }
+        assert asr_engine_warning(ta_nocmd).is_some()
+        let ta_cmd = EngineProfile { name: "ta", adapter: "tinyasr_local", url: .None, model: .None, api_key_env: .None, voice: .None, command: .Some("tinyasr-cli.exe"), args: [] }
+        assert asr_engine_warning(ta_cmd).is_none()
         let oai = EngineProfile { name: "oai", adapter: "openai_asr", url: .Some("https://api.openai.com/v1"), model: .None, api_key_env: .Some("SKYTR_TEST_UNSET_VAR"), voice: .None, command: .None, args: [] }
         let w = asr_engine_warning(oai)
         assert w.is_some()
