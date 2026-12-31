@@ -1006,7 +1006,7 @@ fn cmd_dub_voice(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                 }
             }
         }
-        .None => 20,
+        .None => 35,
     }
     let limit: u64 = match arg_val(args, "--limit") {
         .Some(v) => {
@@ -1408,7 +1408,7 @@ fn cmd_dub_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
                 }
             }
         }
-        .None => 20,
+        .None => 35,
     }
     let legacy = LegacyOverrides { bridge: arg_val(args, "--bridge"), model: arg_val(args, "--model"), d1: arg_val(args, "--d1") }
     let mkdir_ok: bool = try {
